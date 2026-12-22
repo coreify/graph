@@ -42,7 +42,7 @@ class ThrowingStorage implements Storage {
 
   clear() {}
 
-  getItem() {
+  getItem(): string | null {
     throw new Error("blocked")
   }
 
