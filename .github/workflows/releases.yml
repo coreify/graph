@@ -1,0 +1,136 @@
+name: Releases
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: releases
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      missing: ${{ steps.version.outputs.missing }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Look for a release of this version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version package.json)
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid package version: $version" >&2
+            exit 1
+          fi
+
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+
+          if grep -qxF "v$version" <<< "$tags"; then
+            echo "v$version is already released"
+            missing=false
+          else
+            missing=true
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: check
+    if: needs.check.outputs.missing == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: npm install --ignore-scripts --no-package-lock
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+  release:
+    needs: [check, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Write release notes
+        run: |
+          changes=""
+
+          if [ -f CHANGELOG.md ]; then
+            changes=$(awk -v version="$VERSION" '
+              /^## / {
+                heading = $2
+                gsub(/[][]/, "", heading)
+                if (found) exit
+                found = heading == version
+                next
+              }
+              found { print }
+            ' CHANGELOG.md)
+          fi
+
+          if [ -z "${changes//[[:space:]]/}" ]; then
+            previous=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+            changes=$(git log --no-merges --format='- %s' "${previous:+$previous..}HEAD")
+          fi
+
+          {
+            printf "## What's Changed\n\n%s\n\n" "$changes"
+            printf '## Install\n\n```bash\n%s\n```\n\n' "npm install @coreify/graph"
+            printf '**Full changelog:** %s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commits/v$VERSION"
+          } > "$RUNNER_TEMP/notes.md"
+
+      - name: Create release
+        run: |
+          if git rev-parse --verify --quiet "refs/tags/v$VERSION" > /dev/null; then
+            echo "Tag v$VERSION exists without a release. Create it by hand." >&2
+            exit 1
+          fi
+
+          gh release create "v$VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md"
