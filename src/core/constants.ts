@@ -17,3 +17,4 @@ export const DEFAULT_CANVAS_SIZE: GraphCanvasSize = {
 }
 
 export const DEFAULT_HISTORY_LIMIT = 200
+export const DEFAULT_MAX_PARSED_NODES = 100_000

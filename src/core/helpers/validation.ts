@@ -1,5 +1,5 @@
 export const INTEGER_TOKEN_RE = /^-?\d+$/
-export const NUMBER_TOKEN_RE = /^-?\d+(\.\d+)?$/
+export const NUMBER_TOKEN_RE = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/
 export const HEX_COLOR_RE = /^#[\da-fA-F]{6}$/
 
 export function isValidInteger(value: string): boolean {

@@ -1,6 +1,6 @@
 import { DEFAULT_CANVAS_SIZE, DEFAULT_CONFIG, DEFAULT_HISTORY_LIMIT } from "./constants"
 import { clamp } from "./helpers/validation"
-import { applyLayout, getEdgeKey } from "./layouts"
+import { applyLayout } from "./layouts"
 import { generateGraphText, parseGraphText } from "./text"
 import type {
   GraphCanvasSize,
@@ -21,6 +21,7 @@ export interface CreateGraphStoreOptions<TNodeData = unknown, TEdgeData = unknow
   initialState?: Partial<GraphState<TNodeData, TEdgeData>>
   historyLimit?: number
   random?: () => number
+  maxParsedNodes?: number
 }
 
 export interface GraphStore<TNodeData = unknown, TEdgeData = unknown> {
@@ -81,42 +82,67 @@ export interface GraphStore<TNodeData = unknown, TEdgeData = unknown> {
   redo(): void
 }
 
-function cloneNodes<TNodeData>(nodes: GraphNode<TNodeData>[]) {
-  return nodes.map((node) => ({ ...node }))
+function finiteOr(value: number, fallback: number) {
+  return Number.isFinite(value) ? value : fallback
 }
 
-function cloneEdges<TEdgeData>(edges: GraphEdge<TEdgeData>[]) {
-  return edges.map((edge) => ({ ...edge }))
+function normalizeNode<TNodeData>(
+  node: GraphNode<TNodeData>,
+  fallback?: GraphNode<TNodeData>
+): GraphNode<TNodeData> {
+  const isComplete =
+    typeof node.label === "string" &&
+    typeof node.fixed === "boolean" &&
+    Number.isFinite(node.x) &&
+    Number.isFinite(node.y) &&
+    Number.isFinite(node.vx) &&
+    Number.isFinite(node.vy)
+  if (isComplete) return Object.isFrozen(node) ? node : Object.freeze({ ...node })
+  return Object.freeze({
+    ...node,
+    label: String(node.label ?? fallback?.label ?? node.id),
+    x: finiteOr(node.x, fallback?.x ?? 0),
+    y: finiteOr(node.y, fallback?.y ?? 0),
+    vx: finiteOr(node.vx, 0),
+    vy: finiteOr(node.vy, 0),
+    fixed: Boolean(node.fixed),
+  })
 }
 
-function deepFreeze<T>(value: T): T {
-  if (!value || typeof value !== "object" || Object.isFrozen(value)) {
-    return value
+function normalizeEdge<TEdgeData>(edge: GraphEdge<TEdgeData>): GraphEdge<TEdgeData> {
+  if (edge.weight === undefined || (typeof edge.weight === "number" && !Number.isNaN(edge.weight))) {
+    return Object.isFrozen(edge) ? edge : Object.freeze({ ...edge })
   }
-  Object.freeze(value)
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      deepFreeze(item)
-    }
-    return value
-  }
-  for (const key of Object.keys(value as Record<string, unknown>)) {
-    deepFreeze((value as Record<string, unknown>)[key])
-  }
-  return value
+  const { weight, ...rest } = edge
+  return Object.freeze(rest)
 }
 
-function cloneState<TNodeData, TEdgeData>(
-  state: GraphState<TNodeData, TEdgeData>
+function freezeState<TNodeData, TEdgeData>(
+  next: GraphState<TNodeData, TEdgeData>,
+  current?: GraphState<TNodeData, TEdgeData>
 ): GraphState<TNodeData, TEdgeData> {
-  return deepFreeze({
-    nodes: cloneNodes(state.nodes),
-    edges: cloneEdges(state.edges),
-    direction: state.direction,
-    indexMode: state.indexMode,
-    config: { ...state.config },
-    customLabels: { ...state.customLabels },
-    canvasSize: { ...state.canvasSize },
+  return Object.freeze({
+    nodes:
+      next.nodes === current?.nodes
+        ? current.nodes
+        : (Object.freeze(
+            next.nodes.map((node) => normalizeNode(node))
+          ) as GraphNode<TNodeData>[]),
+    edges:
+      next.edges === current?.edges
+        ? current.edges
+        : (Object.freeze(next.edges.map(normalizeEdge)) as GraphEdge<TEdgeData>[]),
+    direction: next.direction,
+    indexMode: next.indexMode,
+    config: next.config === current?.config ? current.config : Object.freeze({ ...next.config }),
+    customLabels:
+      next.customLabels === current?.customLabels
+        ? current.customLabels
+        : Object.freeze({ ...next.customLabels }),
+    canvasSize:
+      next.canvasSize === current?.canvasSize
+        ? current.canvasSize
+        : Object.freeze({ ...next.canvasSize }),
   })
 }
 
@@ -138,13 +164,13 @@ function sameEdge<TEdgeData>(
 function normalizeInitialState<TNodeData, TEdgeData>(
   initialState?: Partial<GraphState<TNodeData, TEdgeData>>
 ): GraphState<TNodeData, TEdgeData> {
-  return deepFreeze({
-    nodes: cloneNodes(initialState?.nodes ?? []),
-    edges: cloneEdges(initialState?.edges ?? []),
+  return freezeState({
+    nodes: initialState?.nodes ?? [],
+    edges: initialState?.edges ?? [],
     direction: initialState?.direction ?? "undirected",
     indexMode: initialState?.indexMode ?? "0-index",
     config: { ...DEFAULT_CONFIG, ...(initialState?.config ?? {}) },
-    customLabels: { ...(initialState?.customLabels ?? {}) },
+    customLabels: initialState?.customLabels ?? {},
     canvasSize: { ...DEFAULT_CANVAS_SIZE, ...(initialState?.canvasSize ?? {}) },
   })
 }
@@ -160,9 +186,8 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
   const events = new Map<string, Set<(payload: unknown) => void>>()
 
   function emitState() {
-    const snapshot = getState()
     listeners.forEach((listener) => listener())
-    events.get("state:change")?.forEach((listener) => listener(snapshot))
+    events.get("state:change")?.forEach((listener) => listener(state))
   }
 
   function emit<K extends keyof GraphStoreEventMap<TNodeData, TEdgeData>>(
@@ -172,12 +197,8 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
     events.get(event)?.forEach((listener) => listener(payload))
   }
 
-  function snapshotFromState() {
-    return cloneState(state)
-  }
-
   function pushHistory() {
-    past.push(snapshotFromState())
+    past.push(state)
     if (past.length > historyLimit) {
       past.shift()
     }
@@ -191,7 +212,7 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
     if (mutationOptions.recordHistory !== false) {
       pushHistory()
     }
-    state = cloneState(nextState)
+    state = freezeState(nextState, state)
     emitState()
   }
 
@@ -231,17 +252,15 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
   ) {
     commit(
       {
-        ...state,
-        ...partial,
+        nodes: partial.nodes ?? state.nodes,
+        edges: partial.edges ?? state.edges,
+        direction: partial.direction ?? state.direction,
+        indexMode: partial.indexMode ?? state.indexMode,
         config: partial.config ? { ...state.config, ...partial.config } : state.config,
-        customLabels: partial.customLabels
-          ? { ...partial.customLabels }
-          : { ...state.customLabels },
+        customLabels: partial.customLabels ?? state.customLabels,
         canvasSize: partial.canvasSize
           ? { ...state.canvasSize, ...partial.canvasSize }
-          : { ...state.canvasSize },
-        nodes: partial.nodes ? cloneNodes(partial.nodes) : cloneNodes(state.nodes),
-        edges: partial.edges ? cloneEdges(partial.edges) : cloneEdges(state.edges),
+          : state.canvasSize,
       },
       mutationOptions
     )
@@ -255,11 +274,11 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
   }
 
   function setNodes(nodes: GraphNode<TNodeData>[], mutationOptions: GraphMutationOptions = {}) {
-    commit({ ...state, nodes: cloneNodes(nodes) }, mutationOptions)
+    commit({ ...state, nodes }, mutationOptions)
   }
 
   function setEdges(edges: GraphEdge<TEdgeData>[], mutationOptions: GraphMutationOptions = {}) {
-    commit({ ...state, edges: cloneEdges(edges) }, mutationOptions)
+    commit({ ...state, edges }, mutationOptions)
   }
 
   function setDirection(direction: GraphDirection, mutationOptions: GraphMutationOptions = {}) {
@@ -299,8 +318,25 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
 
   function addNode(node: GraphNode<TNodeData>, mutationOptions: GraphMutationOptions = {}) {
     if (state.nodes.some((current) => current.id === node.id)) return
-    commit({ ...state, nodes: [...state.nodes, { ...node }] }, mutationOptions)
+    commit({ ...state, nodes: [...state.nodes, node] }, mutationOptions)
     emit("node:add", { ...node })
+  }
+
+  function renameReferences(id: string, nextId: string) {
+    const { [id]: customLabel, ...customLabels } = state.customLabels
+    return {
+      edges: state.edges.map((edge) =>
+        edge.source === id || edge.target === id
+          ? {
+              ...edge,
+              source: edge.source === id ? nextId : edge.source,
+              target: edge.target === id ? nextId : edge.target,
+            }
+          : edge
+      ),
+      customLabels:
+        customLabel === undefined ? state.customLabels : { ...customLabels, [nextId]: customLabel },
+    }
   }
 
   function updateNode(
@@ -310,18 +346,27 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
   ) {
     const index = state.nodes.findIndex((node) => node.id === id)
     if (index < 0) return
-    const nodes = cloneNodes(state.nodes)
-    nodes[index] = { ...nodes[index], ...patch }
-    commit({ ...state, nodes }, mutationOptions)
+    const current = state.nodes[index]
+    const nextId = patch.id ?? id
+    const isRenamed = nextId !== id
+    if (isRenamed && state.nodes.some((node) => node.id === nextId)) return
+    const nodes = [...state.nodes]
+    nodes[index] = normalizeNode({ ...current, ...patch, id: nextId }, current)
+    commit(
+      isRenamed ? { ...state, nodes, ...renameReferences(id, nextId) } : { ...state, nodes },
+      mutationOptions
+    )
     emit("node:update", { ...nodes[index] })
   }
 
   function removeNode(id: string, mutationOptions: GraphMutationOptions = {}) {
     const node = state.nodes.find((current) => current.id === id)
     if (!node) return
+    const { [id]: removedLabel, ...customLabels } = state.customLabels
     commit(
       {
         ...state,
+        customLabels: removedLabel === undefined ? state.customLabels : customLabels,
         nodes: state.nodes.filter((current) => current.id !== id),
         edges: state.edges.filter((edge) => edge.source !== id && edge.target !== id),
       },
@@ -338,7 +383,7 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
       sameEdge(state.direction, current, edge.source, edge.target)
     )
     if (exists) return
-    commit({ ...state, edges: [...state.edges, { ...edge }] }, mutationOptions)
+    commit({ ...state, edges: [...state.edges, edge] }, mutationOptions)
     emit("edge:add", { ...edge })
   }
 
@@ -352,8 +397,26 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
       sameEdge(state.direction, edge, source, target)
     )
     if (index < 0) return
-    const edges = cloneEdges(state.edges)
-    edges[index] = { ...edges[index], ...patch }
+    const current = state.edges[index]
+    const next = {
+      ...current,
+      ...patch,
+      source: patch.source ?? current.source,
+      target: patch.target ?? current.target,
+    }
+    if (next.source !== current.source || next.target !== current.target) {
+      const isInvalid =
+        next.source === next.target ||
+        !state.nodes.some((node) => node.id === next.source) ||
+        !state.nodes.some((node) => node.id === next.target) ||
+        state.edges.some(
+          (edge, edgeIndex) =>
+            edgeIndex !== index && sameEdge(state.direction, edge, next.source, next.target)
+        )
+      if (isInvalid) return
+    }
+    const edges = [...state.edges]
+    edges[index] = normalizeEdge(next)
     commit({ ...state, edges }, mutationOptions)
     emit("edge:update", { ...edges[index] })
   }
@@ -381,8 +444,7 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
     y: number,
     mutationOptions: GraphMutationOptions = {}
   ) {
-    const index = state.nodes.findIndex((node) => node.id === id)
-    if (index < 0) return
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
     const margin = state.config.nodeRadius + 10
     const maxX = Math.max(margin, state.canvasSize.width - margin)
     const maxY = Math.max(margin, state.canvasSize.height - margin)
@@ -415,18 +477,16 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
   }
 
   function fixAllNodes(mutationOptions: GraphMutationOptions = {}) {
-    const nodes = state.nodes.map((node) => ({
-      ...node,
-      fixed: true,
-    }))
+    const nodes = state.nodes.map((node) =>
+      node.fixed === true ? node : { ...node, fixed: true }
+    )
     commit({ ...state, nodes }, mutationOptions)
   }
 
   function unfixAllNodes(mutationOptions: GraphMutationOptions = {}) {
-    const nodes = state.nodes.map((node) => ({
-      ...node,
-      fixed: false,
-    }))
+    const nodes = state.nodes.map((node) =>
+      node.fixed === false ? node : { ...node, fixed: false }
+    )
     commit({ ...state, nodes }, mutationOptions)
   }
 
@@ -440,7 +500,7 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
       nodeRadius: state.config.nodeRadius,
     })
     commit({ ...state, nodes }, mutationOptions)
-    emit("layout:change", { algorithm, nodes: cloneNodes(nodes) })
+    emit("layout:change", { algorithm, nodes: nodes.map((node) => ({ ...node })) })
   }
 
   function parseFromText(text: string) {
@@ -452,6 +512,7 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
       canvasSize: state.canvasSize,
       nodeRadius: state.config.nodeRadius,
       random: options.random,
+      maxNodes: options.maxParsedNodes,
     })
 
     if (!result.ok) {
@@ -462,9 +523,9 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
     commit(
       {
         ...state,
-        nodes: cloneNodes(result.value.nodes),
-        edges: cloneEdges(result.value.edges),
-        customLabels: { ...result.value.customLabels },
+        nodes: result.value.nodes,
+        edges: result.value.edges,
+        customLabels: result.value.customLabels,
       },
       {}
     )
@@ -499,8 +560,8 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
   function undo() {
     const previous = past.pop()
     if (!previous) return
-    future.push(snapshotFromState())
-    state = cloneState(previous)
+    future.push(state)
+    state = previous
     emitState()
     emit("history:undo", previous)
   }
@@ -508,8 +569,8 @@ export function createGraphStore<TNodeData = unknown, TEdgeData = unknown>(
   function redo() {
     const next = future.pop()
     if (!next) return
-    past.push(snapshotFromState())
-    state = cloneState(next)
+    past.push(state)
+    state = next
     emitState()
     emit("history:redo", next)
   }
@@ -556,6 +617,5 @@ export function isDuplicateEdge(
   source: string,
   target: string
 ) {
-  const targetKey = getEdgeKey(source, target, direction)
-  return edges.some((edge) => getEdgeKey(edge.source, edge.target, direction) === targetKey)
+  return edges.some((edge) => sameEdge(direction, edge, source, target))
 }

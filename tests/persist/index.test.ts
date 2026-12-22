@@ -146,4 +146,37 @@ describe("persist helpers", () => {
     expect(loadFromLocalStorage("graph", { storage })).toBeNull()
     expect(removeFromLocalStorage("graph", { storage })).toBe(false)
   })
+
+  test("groups rapid saves and writes the last one on detach", () => {
+    vi.useFakeTimers()
+    try {
+      const storage = new MemoryStorage()
+      const setItem = vi.spyOn(storage, "setItem")
+      const store = createGraphStore({ initialState: state })
+      const plugin = createPersistPlugin({ key: "graph", storage, saveDelay: 100 })
+      const detach = plugin.attach(store)
+
+      for (let x = 100; x < 150; x += 1) store.updateNodePosition("0", x, 100)
+      expect(setItem).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(100)
+      expect(setItem).toHaveBeenCalledTimes(1)
+      expect(plugin.load()?.nodes[0].x).toBe(149)
+
+      store.updateNodePosition("0", 200, 100)
+      detach()
+      expect(plugin.load()?.nodes[0].x).toBe(200)
+      vi.runAllTimers()
+      expect(setItem).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("keeps the last good save when a state cannot be stored", () => {
+    const storage = new MemoryStorage()
+    saveToLocalStorage("graph", state, { storage })
+    const broken = { ...state, nodes: [{ ...state.nodes[0], x: Number.NaN }] }
+    expect(saveToLocalStorage("graph", broken, { storage })).toBe(false)
+    expect(loadFromLocalStorage("graph", { storage })).toEqual(state)
+  })
 })

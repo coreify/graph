@@ -1,48 +1,23 @@
-import { ForceSimulation } from "../core/simulation"
-import type { GraphEdge, GraphNode } from "../core/types"
+import { createInlineSimulation } from "../core/simulation"
+import type { WorkerRequest } from "./protocol"
 
-type SyncMessage<TNodeData, TEdgeData> = {
-  id: number
-  type: "sync"
-  payload: {
-    nodes: GraphNode<TNodeData>[]
-    edges: GraphEdge<TEdgeData>[]
-    centerX: number
-    centerY: number
-    idealLength: number
-  }
-}
+const simulation = createInlineSimulation()
 
-type TickMessage = {
-  id: number
-  type: "tick"
-}
+self.onmessage = (event: MessageEvent<WorkerRequest>) => {
+  const message = event.data
 
-const simulation = new ForceSimulation()
-let nodes: GraphNode[] = []
-
-self.onmessage = (event: MessageEvent<SyncMessage<unknown, unknown> | TickMessage>) => {
-  if (event.data.type === "sync") {
-    nodes = event.data.payload.nodes.map((node) => ({ ...node }))
-    simulation.mergeSyncNodes(nodes)
-    simulation.syncEdges(event.data.payload.edges)
-    simulation.setCenter(event.data.payload.centerX, event.data.payload.centerY)
-    simulation.setIdealLength(event.data.payload.idealLength)
-    self.postMessage({
-      id: event.data.id,
-      type: "ack",
-    })
+  if (message.type === "sync") {
+    const { nodes, edges, ...options } = message.payload
+    simulation.sync(nodes, edges, options)
+    self.postMessage({ id: message.id, type: "ack" })
     return
   }
 
-  const running = simulation.tick()
-  nodes = simulation.writeBack(nodes)
-  self.postMessage({
-    id: event.data.id,
-    type: "tick",
-    payload: {
-      running,
-      nodes,
-    },
-  })
+  if (message.type === "reheat") {
+    simulation.reheat(message.payload.alpha)
+    self.postMessage({ id: message.id, type: "ack" })
+    return
+  }
+
+  self.postMessage({ id: message.id, type: "tick", payload: simulation.tick() })
 }

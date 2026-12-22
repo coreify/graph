@@ -1,317 +1,188 @@
-# `@coreify/graph`
+<div align="center">
 
-Headless, framework-agnostic graph engine with optional React bindings.
+<img src="assets/icon.png" alt="" width="96" height="96">
 
-It ships with:
-- a reactive graph store
-- force-directed simulation
-- layout helpers
-- text parsing and generation
-- graph algorithms
-- serialization helpers
-- persistence helpers
-- optional worker-based simulation
-- optional React hooks
+# Coreify Graph
 
-## Install
+Store, lay out and analyze graphs in any JavaScript app. You draw them however you like: SVG, canvas, or React.
+
+[Documentation](https://graph.js.org) · [npm](https://www.npmjs.com/package/@coreify/graph) · [Report a bug](https://github.com/coreify/graph/issues)
+
+</div>
+
+## Get positions, not a widget
+
+Give it nodes and edges, and it gives you coordinates. The same graph below is arranged three ways, with the shortest route from Depot to Harbour found by `dijkstra`.
+
+<img src="assets/layouts.png" alt="One graph of eleven places in a force, a layered and a circular layout, with the shortest route highlighted in green" width="800">
+
+## Quick start
 
 ```bash
 npm install @coreify/graph
 ```
 
-If you use the React bindings:
-
-```bash
-npm install react
-```
-
-## Package Structure
-
 ```ts
-import { createGraphStore, createInlineSimulation, ForceSimulation } from "@coreify/graph/core"
-import { useGraphStore, useGraphSelector } from "@coreify/graph/react"
-import { bfs, dijkstra, topoSort } from "@coreify/graph/algorithms"
-import { serialize, deserialize, toDOT } from "@coreify/graph/serialization"
-import { saveToLocalStorage, loadFromLocalStorage } from "@coreify/graph/persist"
-import { createWorkerSimulation } from "@coreify/graph/worker"
-```
-
-The root barrel also re-exports the main headless APIs:
-
-```ts
-import { createGraphStore, bfs, serialize } from "@coreify/graph"
-```
-
-Use explicit subpaths for `worker`.
-
-## Core Example
-
-```ts
-import { createGraphStore, DEFAULT_CONFIG } from "@coreify/graph/core"
-
-const store = createGraphStore({
-  initialState: {
-    direction: "undirected",
-    indexMode: "0-index",
-    config: DEFAULT_CONFIG,
-    nodes: [
-      { id: "0", label: "0", x: 120, y: 120, vx: 0, vy: 0, fixed: false },
-      { id: "1", label: "1", x: 260, y: 160, vx: 0, vy: 0, fixed: false },
-    ],
-    edges: [{ source: "0", target: "1", weight: 2 }],
-  },
-})
-
-store.addNode({
-  id: "2",
-  label: "2",
-  x: 320,
-  y: 240,
-  vx: 0,
-  vy: 0,
-  fixed: false,
-})
-
-store.addEdge({ source: "1", target: "2", label: "road" })
-store.arrangeCircular()
-
-const snapshot = store.getState()
-console.log(snapshot.nodes.length)
-```
-
-## Typed Events
-
-```ts
-import { createGraphStore } from "@coreify/graph/core"
+import { createGraphStore, dijkstra } from "@coreify/graph"
 
 const store = createGraphStore()
 
-store.on("node:add", (node) => {
-  console.log("added node", node.id)
-})
+store.parseFromText(`
+  Depot -> Market 4
+  Depot -> School 3
+  School -> Station 5
+  Market -> Station 6
+`)
+store.arrangeLayered()
 
-store.on("layout:change", ({ algorithm }) => {
-  console.log("layout changed", algorithm)
-})
+const { nodes, edges } = store.getState()
+const route = dijkstra(nodes, edges, "Depot")
 
-store.on("parse:error", (issues) => {
-  console.error(issues)
-})
+route.pathTo("Station")
+route.distances.Station
 ```
 
-## Text Format
+The path is `["Depot", "School", "Station"]` and the distance is `8`. Every node now has an `x` and a `y`, ready to draw.
 
-The parser supports:
-- indexed graphs
-- comment lines with `#`
-- isolated nodes
-- named-node edges
-- validation issues with line numbers
+## Undo comes built in
 
-### Indexed format
+Every change goes through the store, so `undo()` and `redo()` work without extra code. Listen to everything, or only to what you need.
+
+```ts
+import { createGraphStore } from "@coreify/graph"
+
+const store = createGraphStore()
+
+store.on("node:add", (node) => console.log("Added", node.id))
+
+store.addNode({ id: "a", label: "A", x: 80, y: 80, vx: 0, vy: 0, fixed: false })
+store.undo()
+```
+
+Pass `{ recordHistory: false }` to any change that should not become an undo step, such as each move while dragging.
+
+## Re-render only what changed
+
+The React hooks take your store, and a selector picks the part a component needs. React is optional and only used by `@coreify/graph/react`.
+
+```tsx
+import { createGraphStore } from "@coreify/graph"
+import { useGraphSelector, useGraphStore } from "@coreify/graph/react"
+
+const store = createGraphStore()
+
+export function GraphPanel() {
+  const { nodes } = useGraphStore(store)
+  const edgeCount = useGraphSelector(store, (state) => state.edges.length)
+
+  return (
+    <p>
+      {nodes.length} nodes, {edgeCount} edges
+    </p>
+  )
+}
+```
+
+When a selector builds a new array or object, pass a comparison as the third argument to skip renders where the contents are equal.
+
+## Keep the page smooth
+
+`createWorkerSimulation` runs the force layout in a Web Worker. Your node `data` stays on the page and is never copied to the worker.
+
+```ts
+import { createGraphStore } from "@coreify/graph"
+import { createWorkerSimulation } from "@coreify/graph/worker"
+
+const store = createGraphStore()
+const { nodes, edges } = store.getState()
+const simulation = createWorkerSimulation()
+
+await simulation.sync(nodes, edges, { centerX: 400, centerY: 300 })
+
+let frame = await simulation.tick()
+while (frame.running) {
+  store.setNodes(frame.nodes, { recordHistory: false })
+  frame = await simulation.tick()
+}
+
+simulation.terminate()
+```
+
+Call `reheat()` to start moving again after it settles. Without a worker, `createInlineSimulation` has the same methods and returns results directly.
+
+With Vite, add this to your config so the worker file is found during development:
+
+```ts
+export default {
+  optimizeDeps: { exclude: ["@coreify/graph"] },
+}
+```
+
+## And the rest
+
+| Feature | Details |
+| --- | --- |
+| **Layouts** | Force, layered, circular, and grid |
+| **Paths** | `bfs`, `dfs`, `dijkstra`, `bellmanFord` |
+| **Structure** | `connectedComponents`, `stronglyConnectedComponents`, `hasCycle`, `topoSort` |
+| **Trees and importance** | `kruskal`, `prim`, `degreeCentrality`, `betweennessCentrality` |
+| **Export** | JSON, Graphviz DOT, adjacency list, adjacency matrix |
+| **Share links** | `encodeGraphStateForShare` turns a graph into URL-safe text |
+| **Saving** | `createPersistPlugin` keeps a store in `localStorage` or any other storage |
+| **TypeScript** | Types included, also for your own `data` on nodes and edges |
+
+It has no runtime dependencies and sends nothing over the network.
+
+## Write a graph as text
+
+Name the nodes, or start with a number to use indexes. A weight and a label can follow each edge, and `#` starts a comment.
 
 ```txt
-# node count
+Alice -> Bob 2 "best friends"
+Carol
+```
+
+```txt
 4
 0 1 3.5 "road A"
 1 2
 3
 ```
 
-### Named format
+When something is wrong, `parseFromText` returns `ok: false` with the line number and the reason, and leaves your graph as it was.
 
-```txt
-Alice
-Bob
-Alice -> Bob 2 "friendship"
-```
+## Imports
 
-### Parsing example
+`@coreify/graph` has everything except React and the worker. Smaller entry points are there if you want them.
 
-```ts
-import { createGraphStore } from "@coreify/graph/core"
+| Import | What is inside |
+| --- | --- |
+| `@coreify/graph/core` | Store, text format, layouts, simulation |
+| `@coreify/graph/algorithms` | Paths, structure, trees, importance |
+| `@coreify/graph/serialization` | JSON, DOT, adjacency, share links |
+| `@coreify/graph/persist` | Saving and loading |
+| `@coreify/graph/react` | `useGraphStore`, `useGraphSelector` |
+| `@coreify/graph/worker` | `createWorkerSimulation` |
+| `@coreify/graph/worker/thread` | The worker file, for your own `workerFactory` |
 
-const store = createGraphStore()
+## Settings
 
-const result = store.parseFromText(`
-  # graph
-  3
-  0 1 4 "A"
-  2
-`)
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `createGraphStore({ historyLimit })` | `200` | How many steps can be undone |
+| `createGraphStore({ maxParsedNodes })` | `100000` | The most nodes `parseFromText` accepts |
+| `createPersistPlugin({ saveDelay })` | `0` | Milliseconds to group saves. Use it while dragging or animating |
+| `encodeGraphStateForShare(state, { includeData })` | `true` | Set to `false` to keep node and edge `data` out of the link |
 
-if (!result.ok) {
-  console.error(result.issues)
-}
-```
+## Before you rely on it
 
-## Force Simulation
+- **A share link is not encrypted.** Anyone who has it can read the labels, and the `data` unless you leave it out.
+- **Treat a decoded link like any user input.** Its shape is checked, but labels and colors can contain any text. Escape them if you build HTML yourself.
+- **Algorithms read edges as undirected** unless you pass `{ direction: "directed" }`. `topoSort` and `stronglyConnectedComponents` are always directed.
+- **Some inputs throw.** A start node that does not exist, a negative weight in `dijkstra`, a cycle in `topoSort`, and a disconnected graph in `prim`.
+- **Your `data` stays yours.** The store never copies or freezes it, so changing it in place does not notify anyone. Use `updateNode`.
+- **The worker needs a bundler or a server.** It loads its own file, so a content security policy must allow `worker-src 'self'`.
 
-```ts
-import { ForceSimulation } from "@coreify/graph/core"
+## Links
 
-const simulation = new ForceSimulation()
-simulation.syncNodes(nodes)
-simulation.syncEdges(edges)
-simulation.setCenter(400, 300)
-simulation.setIdealLength(140)
-
-while (simulation.tick()) {
-  // loop until alpha cools down
-}
-
-const nextNodes = simulation.writeBack(nodes)
-```
-
-If you want a synchronous simulation loop without a worker, use the inline helper:
-
-```ts
-import { createInlineSimulation } from "@coreify/graph/core"
-
-const simulation = createInlineSimulation()
-simulation.sync(nodes, edges, { centerX: 400, centerY: 300 })
-const { running, nodes: nextNodes } = simulation.tick()
-```
-
-## Layouts
-
-```ts
-import { arrangeCircular, arrangeGrid, arrangeLayered } from "@coreify/graph/core"
-
-const circular = arrangeCircular(nodes, { canvasSize: { width: 800, height: 600 } })
-const grid = arrangeGrid(nodes, { canvasSize: { width: 800, height: 600 } })
-const layered = arrangeLayered(nodes, edges, {
-  canvasSize: { width: 800, height: 600 },
-  direction: "directed",
-})
-```
-
-## Algorithms
-
-```ts
-import {
-  bfs,
-  dfs,
-  dijkstra,
-  bellmanFord,
-  connectedComponents,
-  stronglyConnectedComponents,
-  hasCycle,
-  topoSort,
-  kruskal,
-  prim,
-  degreeCentrality,
-  betweennessCentrality,
-} from "@coreify/graph/algorithms"
-
-const traversal = bfs(nodes, edges, "A")
-const shortest = dijkstra(nodes, edges, "A")
-const order = topoSort(nodes, directedEdges)
-
-console.log(traversal.pathTo("C"))
-console.log(shortest.distances)
-console.log(order)
-```
-
-## Serialization
-
-```ts
-import {
-  serialize,
-  deserialize,
-  encodeGraphStateForShare,
-  decodeGraphStateFromShare,
-  toAdjacencyList,
-  toAdjacencyMatrix,
-  toDOT,
-} from "@coreify/graph/serialization"
-
-const json = serialize(store.getState())
-const restored = deserialize(json)
-
-const encoded = encodeGraphStateForShare(store.getState())
-const decoded = decodeGraphStateFromShare(encoded)
-
-const adjacencyList = toAdjacencyList(decoded.nodes, decoded.edges)
-const adjacencyMatrix = toAdjacencyMatrix(decoded.nodes, decoded.edges)
-const dot = toDOT(decoded.nodes, decoded.edges, { directed: true, graphName: "G" })
-```
-
-## Persistence
-
-```ts
-import {
-  saveToLocalStorage,
-  loadFromLocalStorage,
-  createPersistPlugin,
-} from "@coreify/graph/persist"
-
-saveToLocalStorage("demo-graph", store.getState())
-
-const restored = loadFromLocalStorage("demo-graph")
-if (restored) {
-  store.replaceState(restored)
-}
-
-const persist = createPersistPlugin({
-  key: "demo-graph",
-  storage: sessionStorage,
-})
-
-const detach = persist.attach(store)
-detach()
-```
-
-## React Bindings
-
-The React hooks are instance-based. This package does not export a singleton store.
-
-```tsx
-import { createGraphStore } from "@coreify/graph/core"
-import { useGraphSelector, useGraphStore } from "@coreify/graph/react"
-
-const store = createGraphStore()
-
-export function GraphPanel() {
-  const state = useGraphStore(store)
-  const edgeCount = useGraphSelector(store, (snapshot) => snapshot.edges.length)
-
-  return (
-    <div>
-      <p>Nodes: {state.nodes.length}</p>
-      <p>Edges: {edgeCount}</p>
-    </div>
-  )
-}
-```
-
-## Worker Simulation
-
-Use the worker wrapper when you want the simulation loop off the main thread.
-
-```ts
-import { createWorkerSimulation } from "@coreify/graph/worker"
-
-const workerSimulation = createWorkerSimulation()
-
-await workerSimulation.sync(nodes, edges, {
-  centerX: 400,
-  centerY: 300,
-  idealLength: 160,
-})
-
-const { running, nodes: nextNodes } = await workerSimulation.tick()
-
-if (!running) {
-  workerSimulation.terminate()
-}
-```
-
-## Behavior Notes
-
-- Traversal and shortest-path helpers require an existing start node. If the `startId` is missing, they throw.
-- `prim()` requires a connected graph and throws on disconnected input.
-- Named text output preserves quoted identifiers and labels, including escaped characters.
-- Indexed text output is only used when node IDs form a true contiguous numeric range for the current index mode.
-- Persistence helpers fail closed when storage is unavailable or throws.
-- Worker simulation rejects malformed worker messages instead of hanging pending calls.
+[Website](https://graph.js.org) · [Report a bug](https://github.com/coreify/graph/issues) · [MIT license](LICENSE)

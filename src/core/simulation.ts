@@ -1,3 +1,4 @@
+import { clamp } from "./helpers/validation"
 import type { GraphEdge, GraphNode, QTCell } from "./types"
 
 const DAMPING = 0.88
@@ -13,6 +14,13 @@ const ALPHA_DECAY = 0.0228
 
 const BH_THETA_SQ = 0.81
 const BH_NODE_THRESHOLD = 60
+const BH_MAX_DEPTH = 40
+
+const COINCIDENT_DISTANCE_SQ = 1e-12
+const SEPARATION_STEP = 0.01
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
+
+const REHEAT_ALPHA = 0.3
 
 function qtNew(x0: number, y0: number, x1: number, y1: number): QTCell {
   return {
@@ -53,12 +61,12 @@ function qtInsert(
   py: number,
   xs: Float64Array,
   ys: Float64Array,
-  depth: number
+  depth: number,
+  mass = 1
 ) {
-  if (depth > 40) return
   if (cell.mass === 0) {
     cell.bodyIdx = index
-    cell.mass = 1
+    cell.mass = mass
     return
   }
 
@@ -67,8 +75,12 @@ function qtInsert(
 
   if (cell.bodyIdx >= 0) {
     const existingIndex = cell.bodyIdx
+    const isCoincident = xs[existingIndex] === px && ys[existingIndex] === py
+    if (isCoincident || depth >= BH_MAX_DEPTH) {
+      cell.mass += mass
+      return
+    }
     cell.bodyIdx = -1
-    cell.mass = 0
     qtInsert(
       qtChild(cell, qtQuadrant(xs[existingIndex], ys[existingIndex], mx, my)),
       existingIndex,
@@ -76,9 +88,12 @@ function qtInsert(
       ys[existingIndex],
       xs,
       ys,
-      depth + 1
+      depth + 1,
+      cell.mass
     )
   }
+
+  cell.mass += mass
 
   qtInsert(
     qtChild(cell, qtQuadrant(px, py, mx, my)),
@@ -87,7 +102,8 @@ function qtInsert(
     py,
     xs,
     ys,
-    depth + 1
+    depth + 1,
+    mass
   )
 }
 
@@ -95,7 +111,6 @@ function qtMass(cell: QTCell, xs: Float64Array, ys: Float64Array) {
   if (cell.bodyIdx >= 0) {
     cell.cx = xs[cell.bodyIdx]
     cell.cy = ys[cell.bodyIdx]
-    cell.mass = 1
     return
   }
 
@@ -132,9 +147,13 @@ function qtForce(
   const distanceSquared = dx * dx + dy * dy
 
   if (cell.bodyIdx >= 0) {
-    if (cell.bodyIdx !== nodeIndex && distanceSquared > 0) {
+    if (distanceSquared < COINCIDENT_DISTANCE_SQ) {
+      const force = repulsion * SEPARATION_STEP * (cell.mass - 1)
+      vx[nodeIndex] += Math.cos(nodeIndex * GOLDEN_ANGLE) * force
+      vy[nodeIndex] += Math.sin(nodeIndex * GOLDEN_ANGLE) * force
+    } else {
       const distance = Math.sqrt(distanceSquared)
-      const force = repulsion / Math.max(distanceSquared, 1)
+      const force = (repulsion * cell.mass) / Math.max(distanceSquared, 1)
       vx[nodeIndex] -= (dx / distance) * force
       vy[nodeIndex] -= (dy / distance) * force
     }
@@ -196,10 +215,10 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
       this.nodeIds.push(node.id)
       this.nodeLabels.push(node.label)
       this.idToIndex.set(node.id, index)
-      this.x[index] = node.x
-      this.y[index] = node.y
-      this.vx[index] = node.vx
-      this.vy[index] = node.vy
+      this.x[index] = Number.isFinite(node.x) ? node.x : this.centerX
+      this.y[index] = Number.isFinite(node.y) ? node.y : this.centerY
+      this.vx[index] = Number.isFinite(node.vx) ? node.vx : 0
+      this.vy[index] = Number.isFinite(node.vy) ? node.vy : 0
       this.fixed[index] = node.fixed ? 1 : 0
     })
   }
@@ -220,7 +239,7 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
     this.syncNodes(
       nodes.map((node) => {
         const current = previous.get(node.id)
-        return current ? { ...node, ...current } : node
+        return current && !node.fixed ? { ...node, ...current } : node
       })
     )
   }
@@ -243,15 +262,17 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
   }
 
   setCenter(x: number, y: number) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
     this.centerX = x
     this.centerY = y
   }
 
   setIdealLength(length: number) {
+    if (!Number.isFinite(length) || length <= 0) return
     this.idealLength = length
   }
 
-  reheat(alpha = 0.3) {
+  reheat(alpha = REHEAT_ALPHA) {
     this.alpha = Math.max(this.alpha, alpha)
   }
 
@@ -261,6 +282,7 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
 
   setPosition(index: number, x: number, y: number) {
     if (index < 0 || index >= this.count) return
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
     this.x[index] = x
     this.y[index] = y
     this.vx[index] = 0
@@ -282,28 +304,34 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
       return false
     }
 
-    const scale = this.idealLength / BASE_IDEAL_LENGTH
+    const min = this.boundaryMargin
+    const maxX = Math.max(min, this.centerX * 2 - min)
+    const maxY = Math.max(min, this.centerY * 2 - min)
+    const availableLength = Math.sqrt((Math.max(maxX - min, 1) * Math.max(maxY - min, 1)) / count)
+    const spacing =
+      count > BH_NODE_THRESHOLD ? Math.min(this.idealLength, availableLength) : this.idealLength
+    const scale = spacing / BASE_IDEAL_LENGTH
     const repulsion = BASE_REPULSION * scale * scale * this.alpha
 
     if (count > BH_NODE_THRESHOLD) {
-      let minX = this.x[0]
-      let minY = this.y[0]
-      let maxX = this.x[0]
-      let maxY = this.y[0]
+      let left = this.x[0]
+      let top = this.y[0]
+      let right = this.x[0]
+      let bottom = this.y[0]
 
       for (let index = 1; index < count; index += 1) {
-        minX = Math.min(minX, this.x[index])
-        minY = Math.min(minY, this.y[index])
-        maxX = Math.max(maxX, this.x[index])
-        maxY = Math.max(maxY, this.y[index])
+        left = Math.min(left, this.x[index])
+        top = Math.min(top, this.y[index])
+        right = Math.max(right, this.x[index])
+        bottom = Math.max(bottom, this.y[index])
       }
 
-      const size = Math.max(maxX - minX, maxY - minY, 1) + 2
+      const size = Math.max(right - left, bottom - top, 1) + 2
       const root = qtNew(
-        (minX + maxX) / 2 - size / 2,
-        (minY + maxY) / 2 - size / 2,
-        (minX + maxX) / 2 + size / 2,
-        (minY + maxY) / 2 + size / 2
+        (left + right) / 2 - size / 2,
+        (top + bottom) / 2 - size / 2,
+        (left + right) / 2 + size / 2,
+        (top + bottom) / 2 + size / 2
       )
 
       for (let index = 0; index < count; index += 1) {
@@ -327,8 +355,13 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
     } else {
       for (let left = 0; left < count; left += 1) {
         for (let right = left + 1; right < count; right += 1) {
-          const dx = this.x[right] - this.x[left]
-          const dy = this.y[right] - this.y[left]
+          let dx = this.x[right] - this.x[left]
+          let dy = this.y[right] - this.y[left]
+          if (dx * dx + dy * dy < COINCIDENT_DISTANCE_SQ) {
+            const angle = (left * count + right) * GOLDEN_ANGLE
+            dx = Math.cos(angle) * SEPARATION_STEP
+            dy = Math.sin(angle) * SEPARATION_STEP
+          }
           const distanceSquared = Math.max(dx * dx + dy * dy, 1)
           const distance = Math.sqrt(distanceSquared)
           const force = repulsion / distanceSquared
@@ -375,23 +408,34 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
       this.vy[index] += (this.centerY - this.y[index]) * gravity
     }
 
-    const min = this.boundaryMargin
-    const maxX = Math.max(min, this.centerX * 2 - min)
-    const maxY = Math.max(min, this.centerY * 2 - min)
+    const maxStep = count > BH_NODE_THRESHOLD ? spacing : Number.POSITIVE_INFINITY
 
     for (let index = 0; index < count; index += 1) {
       if (this.fixed[index] === 1) continue
       this.vx[index] *= DAMPING
       this.vy[index] *= DAMPING
+      const speed = Math.sqrt(
+        this.vx[index] * this.vx[index] + this.vy[index] * this.vy[index]
+      )
+      if (speed > maxStep) {
+        this.vx[index] *= maxStep / speed
+        this.vy[index] *= maxStep / speed
+      }
       if (Math.abs(this.vx[index]) < MIN_VELOCITY) this.vx[index] = 0
       if (Math.abs(this.vy[index]) < MIN_VELOCITY) this.vy[index] = 0
 
       this.x[index] += this.vx[index]
       this.y[index] += this.vy[index]
-      if (this.x[index] < min) this.x[index] = min
-      if (this.x[index] > maxX) this.x[index] = maxX
-      if (this.y[index] < min) this.y[index] = min
-      if (this.y[index] > maxY) this.y[index] = maxY
+      const isOutside =
+        this.x[index] < min || this.x[index] > maxX || this.y[index] < min || this.y[index] > maxY
+      if (!isOutside) continue
+      const inset = count > BH_NODE_THRESHOLD ? (index / count) * spacing * this.alpha : 0
+      const insetX = inset * Math.abs(Math.cos(index))
+      const insetY = inset * Math.abs(Math.sin(index))
+      const x = clamp(this.x[index], min, maxX)
+      const y = clamp(this.y[index], min, maxY)
+      this.x[index] = clamp(x + (x < this.centerX ? insetX : -insetX), min, maxX)
+      this.y[index] = clamp(y + (y < this.centerY ? insetY : -insetY), min, maxY)
     }
 
     return true
@@ -413,20 +457,43 @@ export class ForceSimulation<TNodeData = unknown, TEdgeData = unknown> {
   }
 }
 
+export interface SimulationSyncOptions {
+  centerX?: number
+  centerY?: number
+  idealLength?: number
+}
+
 export interface InlineSimulation<TNodeData = unknown, TEdgeData = unknown> {
   sync(
     nodes: GraphNode<TNodeData>[],
     edges: GraphEdge<TEdgeData>[],
-    options?: {
-      centerX?: number
-      centerY?: number
-      idealLength?: number
-    }
+    options?: SimulationSyncOptions
   ): void
   tick(): {
     running: boolean
     nodes: GraphNode<TNodeData>[]
   }
+  reheat(alpha?: number): void
+}
+
+function hasSameNodes(previous: GraphNode<unknown>[], next: GraphNode<unknown>[]) {
+  return (
+    previous.length === next.length &&
+    previous.every((node, index) => {
+      const candidate = next[index]
+      if (node.id !== candidate.id || node.fixed !== candidate.fixed) return false
+      return !node.fixed || (node.x === candidate.x && node.y === candidate.y)
+    })
+  )
+}
+
+function hasSameEdges(previous: GraphEdge<unknown>[], next: GraphEdge<unknown>[]) {
+  return (
+    previous.length === next.length &&
+    previous.every(
+      (edge, index) => edge.source === next[index].source && edge.target === next[index].target
+    )
+  )
 }
 
 export function createInlineSimulation<TNodeData = unknown, TEdgeData = unknown>(): InlineSimulation<
@@ -435,22 +502,31 @@ export function createInlineSimulation<TNodeData = unknown, TEdgeData = unknown>
 > {
   const simulation = new ForceSimulation<TNodeData, TEdgeData>()
   let nodes: GraphNode<TNodeData>[] = []
+  let edges: GraphEdge<TEdgeData>[] = []
 
   return {
-    sync(nextNodes, edges, options = {}) {
+    sync(nextNodes, nextEdges, options = {}) {
+      const { centerX, centerY, idealLength } = simulation
+      const isSameGraph = hasSameNodes(nodes, nextNodes) && hasSameEdges(edges, nextEdges)
       nodes = nextNodes.map((node) => ({ ...node }))
+      edges = nextEdges.map((edge) => ({ ...edge }))
+      simulation.setCenter(options.centerX ?? centerX, options.centerY ?? centerY)
+      simulation.setIdealLength(options.idealLength ?? idealLength)
       simulation.mergeSyncNodes(nodes)
       simulation.syncEdges(edges)
-      simulation.setCenter(options.centerX ?? 300, options.centerY ?? 250)
-      simulation.setIdealLength(options.idealLength ?? 140)
+
+      const isSameSpace =
+        centerX === simulation.centerX &&
+        centerY === simulation.centerY &&
+        idealLength === simulation.idealLength
+      if (!isSameGraph || !isSameSpace) simulation.reheat(REHEAT_ALPHA)
     },
     tick() {
       const running = simulation.tick()
-      nodes = simulation.writeBack(nodes)
-      return {
-        running,
-        nodes: nodes.map((node) => ({ ...node })),
-      }
+      return { running, nodes: simulation.writeBack(nodes) }
+    },
+    reheat(alpha = REHEAT_ALPHA) {
+      simulation.reheat(alpha)
     },
   }
 }

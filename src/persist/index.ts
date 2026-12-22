@@ -59,7 +59,10 @@ export function removeFromLocalStorage(
 export function createPersistPlugin<TNodeData = unknown, TEdgeData = unknown>(options: {
   key: string
   storage?: Storage
+  saveDelay?: number
 }) {
+  const saveDelay = options.saveDelay ?? 0
+
   function save(state: GraphState<TNodeData, TEdgeData>) {
     return saveToLocalStorage(options.key, state, {
       storage: options.storage,
@@ -90,9 +93,32 @@ export function createPersistPlugin<TNodeData = unknown, TEdgeData = unknown>(op
         store.replaceState(restore, { recordHistory: false })
       }
 
-      return store.subscribe(() => {
+      if (saveDelay <= 0) {
+        return store.subscribe(() => {
+          save(store.getState())
+        })
+      }
+
+      let timer: ReturnType<typeof setTimeout> | null = null
+
+      function flush() {
+        if (timer === null) return
+        clearTimeout(timer)
+        timer = null
         save(store.getState())
+      }
+
+      const page = typeof window === "undefined" ? null : window
+      page?.addEventListener("pagehide", flush)
+      const unsubscribe = store.subscribe(() => {
+        timer ??= setTimeout(flush, saveDelay)
       })
+
+      return () => {
+        unsubscribe()
+        page?.removeEventListener("pagehide", flush)
+        flush()
+      }
     },
   }
 }

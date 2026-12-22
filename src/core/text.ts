@@ -1,6 +1,5 @@
-import { DEFAULT_CANVAS_SIZE, DEFAULT_CONFIG } from "./constants"
-import { parseInteger, parseNumber } from "./helpers/validation"
-import { getEdgeKey } from "./layouts"
+import { DEFAULT_CANVAS_SIZE, DEFAULT_CONFIG, DEFAULT_MAX_PARSED_NODES } from "./constants"
+import { isValidNumber, parseInteger, parseNumber } from "./helpers/validation"
 import type {
   GraphDirection,
   GraphEdge,
@@ -20,7 +19,15 @@ export interface ParseGraphTextOptions<TNodeData = unknown> {
   canvasSize?: GraphState<TNodeData, unknown>["canvasSize"]
   nodeRadius?: number
   random?: () => number
+  maxNodes?: number
 }
+
+interface Token {
+  value: string
+  isQuoted: boolean
+}
+
+type NodeLookup<TNodeData> = Map<string, GraphNode<TNodeData>>
 
 export interface GenerateGraphTextOptions {
   preferNamedFormat?: boolean
@@ -47,7 +54,8 @@ function stripComments(line: string) {
       result += character
       continue
     }
-    if (character === "'" || character === "\"") {
+    const isTokenStart = result === "" || /\s$/.test(result) || result.endsWith("->")
+    if (isTokenStart && (character === "'" || character === "\"")) {
       quote = character
       result += character
       continue
@@ -103,18 +111,21 @@ function unescapeQuotedToken(token: string) {
   return result
 }
 
-function tokenize(line: string) {
-  return Array.from(line.matchAll(/->|"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\S+/g)).map(
-    (match) => {
-      const token = match[0]
-      if (
-        (token.startsWith("\"") && token.endsWith("\"")) ||
-        (token.startsWith("'") && token.endsWith("'"))
-      ) {
-        return unescapeQuotedToken(token.slice(1, -1))
-      }
-      return token
+function tokenize(line: string): Token[] {
+  const pattern = /->|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:(?!->)\S)+/g
+  return Array.from(line.matchAll(pattern), ([token]) => {
+    const isQuoted =
+      token.length > 1 && /^["']/.test(token) && token[0] === token[token.length - 1]
+    return {
+      value: isQuoted ? unescapeQuotedToken(token.slice(1, -1)) : token,
+      isQuoted,
     }
+  })
+}
+
+function edgeKey(source: string, target: string, direction: GraphDirection) {
+  return JSON.stringify(
+    direction === "directed" || source < target ? [source, target] : [target, source]
   )
 }
 
@@ -143,9 +154,10 @@ function buildNode<TNodeData>(
   id: string,
   label: string,
   index: number,
-  options: ParseGraphTextOptions<TNodeData>
+  options: ParseGraphTextOptions<TNodeData>,
+  existingNodes: NodeLookup<TNodeData>
 ): GraphNode<TNodeData> {
-  const existing = options.existingNodes?.find((node) => node.id === id)
+  const existing = existingNodes.get(id)
   if (existing) {
     return {
       ...existing,
@@ -165,19 +177,20 @@ function buildNode<TNodeData>(
   }
 }
 
-function parseEdgeMetadata(tokens: string[], startIndex: number) {
-  const weight = parseNumber(tokens[startIndex] ?? "")
+function parseEdgeMetadata(tokens: Token[], startIndex: number) {
+  const first = tokens[startIndex]
+  const weight = first && !first.isQuoted ? parseNumber(first.value) : null
   const labelIndex = weight === null ? startIndex : startIndex + 1
-  const label = tokens.slice(labelIndex).join(" ").trim()
+  const label = tokens
+    .slice(labelIndex)
+    .map((token) => token.value)
+    .join(" ")
+    .trim()
 
   return {
     weight: weight ?? undefined,
     label: label || undefined,
   }
-}
-
-function normalizeNodeToken(token: string) {
-  return token
 }
 
 function buildSuccess<TNodeData, TEdgeData>(
@@ -215,12 +228,24 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
   }
 
   const issues: ValidationIssue[] = []
+  const existingNodes: NodeLookup<TNodeData> = new Map(
+    (options.existingNodes ?? []).map((node) => [node.id, node])
+  )
+  const maxNodes = options.maxNodes ?? DEFAULT_MAX_PARSED_NODES
   const firstTokens = tokenize(lines[0].value)
-  const declaredCount = firstTokens.length === 1 ? parseInteger(firstTokens[0]) : null
+  const declaredCount =
+    firstTokens.length === 1 && !firstTokens[0].isQuoted
+      ? parseInteger(firstTokens[0].value)
+      : null
 
   if (declaredCount !== null) {
     if (declaredCount < 0) {
       return buildFailure([{ line: lines[0].line, message: "Node count must be >= 0." }])
+    }
+    if (declaredCount > maxNodes) {
+      return buildFailure([
+        { line: lines[0].line, message: `Node count must be at most ${maxNodes}.` },
+      ])
     }
 
     const indexMode = options.indexMode ?? "0-index"
@@ -230,7 +255,7 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
       const id = String(index)
       const label =
         indexMode === "custom" ? customLabels[id] ?? String(index) : String(index + offset)
-      return buildNode(id, label, index, options)
+      return buildNode(id, label, index, options, existingNodes)
     })
 
     const edges: GraphEdge<TEdgeData>[] = []
@@ -239,7 +264,7 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
     for (const entry of lines.slice(1)) {
       const tokens = tokenize(entry.value)
       if (tokens.length === 1) {
-        const isolatedNode = parseInteger(tokens[0])
+        const isolatedNode = parseInteger(tokens[0].value)
         if (isolatedNode === null) {
           issues.push({
             line: entry.line,
@@ -251,7 +276,7 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
         if (normalized < 0 || normalized >= declaredCount) {
           issues.push({
             line: entry.line,
-            message: `Node ${tokens[0]} is outside the declared node count.`,
+            message: `Node ${tokens[0].value} is outside the declared node count.`,
           })
         }
         continue
@@ -265,8 +290,8 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
         continue
       }
 
-      let source = parseInteger(tokens[0])
-      let target = parseInteger(tokens[1])
+      let source = parseInteger(tokens[0].value)
+      let target = parseInteger(tokens[1].value)
       if (source === null || target === null) {
         issues.push({
           line: entry.line,
@@ -296,7 +321,7 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
         continue
       }
 
-      const key = getEdgeKey(String(source), String(target), direction)
+      const key = edgeKey(String(source), String(target), direction)
       if (seen.has(key)) continue
       seen.add(key)
       const metadata = parseEdgeMetadata(tokens, 2)
@@ -326,21 +351,21 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
     if (tokens.length === 0) continue
 
     if (tokens.length === 1) {
-      const id = normalizeNodeToken(tokens[0]).trim()
-      if (!id) {
+      const id = tokens[0].value
+      if (!id.trim()) {
         issues.push({ line: entry.line, message: "Node name cannot be empty." })
         continue
       }
       if (!nodesById.has(id)) {
-        nodesById.set(id, buildNode(id, id, nodesById.size, options))
+        nodesById.set(id, buildNode(id, id, nodesById.size, options, existingNodes))
       }
       continue
     }
 
-    if (tokens.length >= 3 && tokens[1] === "->") {
-      const source = normalizeNodeToken(tokens[0]).trim()
-      const target = normalizeNodeToken(tokens[2]).trim()
-      if (!source || !target) {
+    if (tokens.length >= 3 && tokens[1].value === "->" && !tokens[1].isQuoted) {
+      const source = tokens[0].value
+      const target = tokens[2].value
+      if (!source.trim() || !target.trim()) {
         issues.push({
           line: entry.line,
           message: "Named edge declarations require both source and target node names.",
@@ -352,13 +377,13 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
         continue
       }
       if (!nodesById.has(source)) {
-        nodesById.set(source, buildNode(source, source, nodesById.size, options))
+        nodesById.set(source, buildNode(source, source, nodesById.size, options, existingNodes))
       }
       if (!nodesById.has(target)) {
-        nodesById.set(target, buildNode(target, target, nodesById.size, options))
+        nodesById.set(target, buildNode(target, target, nodesById.size, options, existingNodes))
       }
 
-      const key = getEdgeKey(source, target, direction)
+      const key = edgeKey(source, target, direction)
       if (seen.has(key)) continue
       seen.add(key)
       const metadata = parseEdgeMetadata(tokens, 3)
@@ -377,6 +402,9 @@ export function parseGraphText<TNodeData = unknown, TEdgeData = unknown>(
     })
   }
 
+  if (nodesById.size > maxNodes) {
+    issues.push({ line: lines[0].line, message: `Node count must be at most ${maxNodes}.` })
+  }
   if (issues.length > 0) return buildFailure(issues)
   return buildSuccess({
     nodes: Array.from(nodesById.values()),
@@ -396,7 +424,7 @@ function escapeQuotedText(value: string) {
 }
 
 function quoteIfNeeded(value: string) {
-  if (value.length === 0 || /[\s#"\\]/.test(value)) {
+  if (value.length === 0 || isValidNumber(value) || /[\s#"'\\]|->/.test(value)) {
     return `"${escapeQuotedText(value)}"`
   }
   return value
@@ -406,14 +434,19 @@ function isNumericId(id: string) {
   return id === "0" || /^[1-9]\d*$/.test(id)
 }
 
-function canUseIndexedFormat<TNodeData, TEdgeData>(
+function getIndexedOffset<TNodeData, TEdgeData>(
   state: Pick<GraphState<TNodeData, TEdgeData>, "nodes" | "indexMode">
 ) {
-  if (state.indexMode === "custom") return false
-  const offset = state.indexMode === "1-index" ? 1 : 0
-  if (!state.nodes.every((node) => isNumericId(node.id))) return false
-  const expected = new Set(state.nodes.map((_, index) => String(index + offset)))
-  return state.nodes.length === expected.size && state.nodes.every((node) => expected.has(node.id))
+  if (state.indexMode === "custom") return null
+  const count = state.nodes.length
+  const ids = new Set(state.nodes.map((node) => node.id))
+  if (ids.size !== count || !state.nodes.every((node) => isNumericId(node.id))) return null
+  const indexes = state.nodes.map((node) => Number(node.id))
+  if (indexes.every((index) => index < count)) return state.indexMode === "1-index" ? 1 : 0
+  if (state.indexMode === "1-index" && indexes.every((index) => index >= 1 && index <= count)) {
+    return 0
+  }
+  return null
 }
 
 export function generateGraphText<TNodeData, TEdgeData>(
@@ -423,12 +456,18 @@ export function generateGraphText<TNodeData, TEdgeData>(
   >,
   options: GenerateGraphTextOptions = {}
 ) {
-  if (options.preferNamedFormat || !canUseIndexedFormat(state)) {
+  const nodeIds = new Set(state.nodes.map((node) => node.id))
+  const edges = state.edges.filter(
+    (edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)
+  )
+  const offset = options.preferNamedFormat ? null : getIndexedOffset(state)
+
+  if (offset === null) {
     const lines: string[] = []
     for (const node of state.nodes) {
       lines.push(`"${escapeQuotedText(node.id)}"`)
     }
-    for (const edge of state.edges) {
+    for (const edge of edges) {
       const parts = [
         `"${escapeQuotedText(edge.source)}"`,
         "->",
@@ -445,10 +484,9 @@ export function generateGraphText<TNodeData, TEdgeData>(
     return lines.join("\n")
   }
 
-  const offset = state.indexMode === "1-index" ? 1 : 0
   const lines = [String(state.nodes.length)]
 
-  for (const edge of state.edges) {
+  for (const edge of edges) {
     const source = Number(edge.source) + offset
     const target = Number(edge.target) + offset
     const parts = [`${source}`, `${target}`]
@@ -462,7 +500,7 @@ export function generateGraphText<TNodeData, TEdgeData>(
   }
 
   const declared = new Set<string>()
-  for (const edge of state.edges) {
+  for (const edge of edges) {
     declared.add(edge.source)
     declared.add(edge.target)
   }
