@@ -1,4 +1,14 @@
 import type { GraphDirection, GraphEdge, GraphNode } from "../core/types"
+import {
+  depthFirstOrder,
+  DisjointSet,
+  indexGraph,
+  indexNodes,
+  MinHeap,
+  pathBuilder,
+  requireStart,
+  toRecord,
+} from "./graph"
 
 export interface TraversalResult {
   order: string[]
@@ -13,83 +23,34 @@ export interface ShortestPathResult {
   pathTo(targetId: string): string[]
 }
 
-function buildAdjacency<TNodeData, TEdgeData>(
-  nodes: GraphNode<TNodeData>[],
-  edges: GraphEdge<TEdgeData>[],
-  direction: GraphDirection
-) {
-  const adjacency = new Map<string, Array<{ id: string; weight: number }>>()
-  for (const node of nodes) {
-    adjacency.set(node.id, [])
-  }
-  for (const edge of edges) {
-    adjacency.get(edge.source)?.push({
-      id: edge.target,
-      weight: edge.weight ?? 1,
-    })
-    if (direction === "undirected") {
-      adjacency.get(edge.target)?.push({
-        id: edge.source,
-        weight: edge.weight ?? 1,
-      })
-    }
-  }
-  return adjacency
-}
-
-function pathBuilder(parents: Record<string, string | null>) {
-  return (targetId: string) => {
-    if (!(targetId in parents)) return []
-    const path: string[] = []
-    let current: string | null = targetId
-    while (current) {
-      path.push(current)
-      current = parents[current] ?? null
-    }
-    return path.reverse()
-  }
-}
-
-function ensureStartNodeExists<TNodeData>(
-  nodes: GraphNode<TNodeData>[],
-  startId: string
-) {
-  if (!nodes.some((node) => node.id === startId)) {
-    throw new Error(`Start node "${startId}" does not exist.`)
-  }
-}
-
 export function bfs<TNodeData, TEdgeData>(
   nodes: GraphNode<TNodeData>[],
   edges: GraphEdge<TEdgeData>[],
   startId: string,
   options: { direction?: GraphDirection } = {}
 ): TraversalResult {
-  ensureStartNodeExists(nodes, startId)
-  const adjacency = buildAdjacency(nodes, edges, options.direction ?? "undirected")
-  const queue = [startId]
-  const order: string[] = []
-  const parents: Record<string, string | null> = { [startId]: null }
-  const distances: Record<string, number> = { [startId]: 0 }
-  const visited = new Set(queue)
+  const graph = indexGraph(nodes, edges, options.direction ?? "undirected")
+  const start = requireStart(graph, startId)
+  const parents = new Int32Array(graph.ids.length).fill(-1)
+  const distances = new Int32Array(graph.ids.length).fill(-1)
+  const order = [start]
+  distances[start] = 0
 
-  while (queue.length > 0) {
-    const current = queue.shift()!
-    order.push(current)
-    for (const neighbor of adjacency.get(current) ?? []) {
-      if (visited.has(neighbor.id)) continue
-      visited.add(neighbor.id)
-      parents[neighbor.id] = current
-      distances[neighbor.id] = distances[current] + 1
-      queue.push(neighbor.id)
+  for (let head = 0; head < order.length; head += 1) {
+    const current = order[head]
+    for (const neighbor of graph.neighbors[current]) {
+      if (distances[neighbor] !== -1) continue
+      distances[neighbor] = distances[current] + 1
+      parents[neighbor] = current
+      order.push(neighbor)
     }
   }
 
   return {
-    order,
-    parents,
-    distances,
-    pathTo: pathBuilder(parents),
+    order: order.map((index) => graph.ids[index]),
+    parents: toRecord(graph, (index) => graph.ids[parents[index]] ?? null, order),
+    distances: toRecord(graph, (index) => distances[index], order),
+    pathTo: pathBuilder(graph, parents, (index) => distances[index] !== -1),
   }
 }
 
@@ -99,37 +60,35 @@ export function dfs<TNodeData, TEdgeData>(
   startId: string,
   options: { direction?: GraphDirection } = {}
 ): TraversalResult {
-  ensureStartNodeExists(nodes, startId)
-  const adjacency = buildAdjacency(nodes, edges, options.direction ?? "undirected")
-  const stack = [startId]
-  const order: string[] = []
-  const parents: Record<string, string | null> = { [startId]: null }
-  const distances: Record<string, number> = { [startId]: 0 }
-  const visited = new Set<string>()
+  const graph = indexGraph(nodes, edges, options.direction ?? "undirected")
+  const start = requireStart(graph, startId)
+  const parents = new Int32Array(graph.ids.length).fill(-1)
+  const distances = new Int32Array(graph.ids.length).fill(-1)
+  const order: number[] = []
+  const stack = [start]
+  const stackParents = [-1]
 
   while (stack.length > 0) {
     const current = stack.pop()!
-    if (visited.has(current)) continue
-    visited.add(current)
+    const parent = stackParents.pop()!
+    if (distances[current] !== -1) continue
+    parents[current] = parent
+    distances[current] = parent === -1 ? 0 : distances[parent] + 1
     order.push(current)
 
-    const neighbors = adjacency.get(current) ?? []
+    const neighbors = graph.neighbors[current]
     for (let index = neighbors.length - 1; index >= 0; index -= 1) {
-      const neighbor = neighbors[index]
-      if (visited.has(neighbor.id)) continue
-      if (!(neighbor.id in parents)) {
-        parents[neighbor.id] = current
-        distances[neighbor.id] = distances[current] + 1
-      }
-      stack.push(neighbor.id)
+      if (distances[neighbors[index]] !== -1) continue
+      stack.push(neighbors[index])
+      stackParents.push(current)
     }
   }
 
   return {
-    order,
-    parents,
-    distances,
-    pathTo: pathBuilder(parents),
+    order: order.map((index) => graph.ids[index]),
+    parents: toRecord(graph, (index) => graph.ids[parents[index]] ?? null, order),
+    distances: toRecord(graph, (index) => distances[index], order),
+    pathTo: pathBuilder(graph, parents, (index) => distances[index] !== -1),
   }
 }
 
@@ -139,44 +98,43 @@ export function dijkstra<TNodeData, TEdgeData>(
   startId: string,
   options: { direction?: GraphDirection } = {}
 ): ShortestPathResult {
-  ensureStartNodeExists(nodes, startId)
-  const adjacency = buildAdjacency(nodes, edges, options.direction ?? "undirected")
-  const distances: Record<string, number> = Object.fromEntries(
-    nodes.map((node) => [node.id, Number.POSITIVE_INFINITY])
-  )
-  const previous: Record<string, string | null> = Object.fromEntries(
-    nodes.map((node) => [node.id, null])
-  )
-  const unvisited = new Set(nodes.map((node) => node.id))
-  distances[startId] = 0
+  const graph = indexGraph(nodes, edges, options.direction ?? "undirected")
+  const start = requireStart(graph, startId)
+  const distances = new Float64Array(graph.ids.length).fill(Number.POSITIVE_INFINITY)
+  const previous = new Int32Array(graph.ids.length).fill(-1)
+  const settled = new Uint8Array(graph.ids.length)
+  const heap = new MinHeap()
+  distances[start] = 0
+  heap.push(0, start)
 
-  while (unvisited.size > 0) {
-    let current: string | null = null
-    let currentDistance = Number.POSITIVE_INFINITY
-    for (const candidate of unvisited) {
-      if (distances[candidate] < currentDistance) {
-        current = candidate
-        currentDistance = distances[candidate]
-      }
-    }
-    if (!current || currentDistance === Number.POSITIVE_INFINITY) break
-    unvisited.delete(current)
-    for (const neighbor of adjacency.get(current) ?? []) {
-      if (neighbor.weight < 0) {
+  while (heap.size > 0) {
+    const { key: distance, value: current } = heap.pop()
+    if (settled[current] === 1) continue
+    settled[current] = 1
+    const neighbors = graph.neighbors[current]
+    const weights = graph.weights[current]
+    for (let index = 0; index < neighbors.length; index += 1) {
+      if (weights[index] < 0) {
         throw new Error("Dijkstra does not support negative edge weights.")
       }
-      const nextDistance = currentDistance + neighbor.weight
-      if (nextDistance < distances[neighbor.id]) {
-        distances[neighbor.id] = nextDistance
-        previous[neighbor.id] = current
+      const neighbor = neighbors[index]
+      const nextDistance = distance + weights[index]
+      if (nextDistance < distances[neighbor]) {
+        distances[neighbor] = nextDistance
+        previous[neighbor] = current
+        heap.push(nextDistance, neighbor)
       }
     }
   }
 
   return {
-    distances,
-    previous,
-    pathTo: pathBuilder(previous),
+    distances: toRecord(graph, (index) => distances[index]),
+    previous: toRecord(graph, (index) => graph.ids[previous[index]] ?? null),
+    pathTo: pathBuilder(
+      graph,
+      previous,
+      (index) => distances[index] !== Number.POSITIVE_INFINITY
+    ),
   }
 }
 
@@ -185,134 +143,95 @@ export function bellmanFord<TNodeData, TEdgeData>(
   edges: GraphEdge<TEdgeData>[],
   startId: string,
   options: { direction?: GraphDirection } = {}
-) {
-  const direction = options.direction ?? "undirected"
-  ensureStartNodeExists(nodes, startId)
-  const distances: Record<string, number> = Object.fromEntries(
-    nodes.map((node) => [node.id, Number.POSITIVE_INFINITY])
-  )
-  const previous: Record<string, string | null> = Object.fromEntries(
-    nodes.map((node) => [node.id, null])
-  )
-  distances[startId] = 0
+): ShortestPathResult & { hasNegativeCycle: boolean } {
+  const graph = indexGraph(nodes, edges, options.direction ?? "undirected")
+  const start = requireStart(graph, startId)
+  const count = graph.ids.length
+  const distances = new Float64Array(count).fill(Number.POSITIVE_INFINITY)
+  const previous = new Int32Array(count).fill(-1)
+  distances[start] = 0
 
-  const allEdges =
-    direction === "directed"
-      ? edges
-      : edges.flatMap((edge) => [
-          edge,
-          { ...edge, source: edge.target, target: edge.source },
-        ])
-
-  for (let round = 0; round < nodes.length - 1; round += 1) {
+  function relax() {
     let changed = false
-    for (const edge of allEdges) {
-      if (distances[edge.source] === Number.POSITIVE_INFINITY) continue
-      const nextDistance = distances[edge.source] + (edge.weight ?? 1)
-      if (nextDistance < distances[edge.target]) {
-        distances[edge.target] = nextDistance
-        previous[edge.target] = edge.source
-        changed = true
+    for (let source = 0; source < count; source += 1) {
+      if (distances[source] === Number.POSITIVE_INFINITY) continue
+      const neighbors = graph.neighbors[source]
+      const weights = graph.weights[source]
+      for (let index = 0; index < neighbors.length; index += 1) {
+        const nextDistance = distances[source] + weights[index]
+        if (nextDistance < distances[neighbors[index]]) {
+          distances[neighbors[index]] = nextDistance
+          previous[neighbors[index]] = source
+          changed = true
+        }
       }
     }
-    if (!changed) break
+    return changed
   }
 
-  let hasNegativeCycle = false
-  for (const edge of allEdges) {
-    if (distances[edge.source] === Number.POSITIVE_INFINITY) continue
-    if (distances[edge.source] + (edge.weight ?? 1) < distances[edge.target]) {
-      hasNegativeCycle = true
+  let hasNegativeCycle = true
+  for (let round = 0; round < count; round += 1) {
+    if (!relax()) {
+      hasNegativeCycle = false
       break
     }
   }
 
   return {
-    distances,
-    previous,
+    distances: toRecord(graph, (index) => distances[index]),
+    previous: toRecord(graph, (index) => graph.ids[previous[index]] ?? null),
     hasNegativeCycle,
-    pathTo: pathBuilder(previous),
+    pathTo: pathBuilder(
+      graph,
+      previous,
+      (index) => distances[index] !== Number.POSITIVE_INFINITY
+    ),
   }
+}
+
+function collectComponents(ids: string[], neighbors: number[][], roots: Iterable<number>) {
+  const visited = new Uint8Array(ids.length)
+  const components: string[][] = []
+
+  for (const root of roots) {
+    if (visited[root] === 1) continue
+    visited[root] = 1
+    const stack = [root]
+    const component: string[] = []
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      component.push(ids[current])
+      for (const neighbor of neighbors[current]) {
+        if (visited[neighbor] === 1) continue
+        visited[neighbor] = 1
+        stack.push(neighbor)
+      }
+    }
+    components.push(component)
+  }
+
+  return components
 }
 
 export function connectedComponents<TNodeData, TEdgeData>(
   nodes: GraphNode<TNodeData>[],
   edges: GraphEdge<TEdgeData>[]
 ) {
-  const adjacency = buildAdjacency(nodes, edges, "undirected")
-  const visited = new Set<string>()
-  const components: string[][] = []
-
-  for (const node of nodes) {
-    if (visited.has(node.id)) continue
-    const stack = [node.id]
-    const component: string[] = []
-    visited.add(node.id)
-    while (stack.length > 0) {
-      const current = stack.pop()!
-      component.push(current)
-      for (const neighbor of adjacency.get(current) ?? []) {
-        if (visited.has(neighbor.id)) continue
-        visited.add(neighbor.id)
-        stack.push(neighbor.id)
-      }
-    }
-    components.push(component)
-  }
-
-  return components
+  const graph = indexGraph(nodes, edges, "undirected")
+  return collectComponents(graph.ids, graph.neighbors, graph.ids.keys())
 }
 
 export function stronglyConnectedComponents<TNodeData, TEdgeData>(
   nodes: GraphNode<TNodeData>[],
   edges: GraphEdge<TEdgeData>[]
 ) {
-  const adjacency = buildAdjacency(nodes, edges, "directed")
-  const reverse = buildAdjacency(
-    nodes,
-    edges.map((edge) => ({
-      ...edge,
-      source: edge.target,
-      target: edge.source,
-    })),
-    "directed"
-  )
-
-  const visited = new Set<string>()
-  const order: string[] = []
-
-  function visit(id: string) {
-    if (visited.has(id)) return
-    visited.add(id)
-    for (const neighbor of adjacency.get(id) ?? []) {
-      visit(neighbor.id)
-    }
-    order.push(id)
-  }
-
-  nodes.forEach((node) => visit(node.id))
-  visited.clear()
-
-  const components: string[][] = []
-  while (order.length > 0) {
-    const start = order.pop()!
-    if (visited.has(start)) continue
-    const stack = [start]
-    const component: string[] = []
-    visited.add(start)
-    while (stack.length > 0) {
-      const current = stack.pop()!
-      component.push(current)
-      for (const neighbor of reverse.get(current) ?? []) {
-        if (visited.has(neighbor.id)) continue
-        visited.add(neighbor.id)
-        stack.push(neighbor.id)
-      }
-    }
-    components.push(component)
-  }
-
-  return components
+  const graph = indexGraph(nodes, edges, "directed")
+  const reversed: number[][] = graph.ids.map(() => [])
+  graph.neighbors.forEach((targets, source) => {
+    for (const target of targets) reversed[target].push(source)
+  })
+  const { order } = depthFirstOrder(graph.neighbors)
+  return collectComponents(graph.ids, reversed, order.reverse())
 }
 
 export function hasCycle<TNodeData, TEdgeData>(
@@ -320,31 +239,18 @@ export function hasCycle<TNodeData, TEdgeData>(
   edges: GraphEdge<TEdgeData>[],
   options: { direction?: GraphDirection } = {}
 ) {
-  const direction = options.direction ?? "undirected"
-  const adjacency = buildAdjacency(nodes, edges, direction)
-  const visited = new Set<string>()
-  const recursion = new Set<string>()
-
-  function visit(id: string, parent: string | null): boolean {
-    visited.add(id)
-    recursion.add(id)
-    for (const neighbor of adjacency.get(id) ?? []) {
-      if (direction === "undirected" && neighbor.id === parent) continue
-      if (!visited.has(neighbor.id)) {
-        if (visit(neighbor.id, id)) return true
-      } else if (direction === "directed" ? recursion.has(neighbor.id) : true) {
-        return true
-      }
-    }
-    recursion.delete(id)
-    return false
+  if (options.direction === "directed") {
+    return depthFirstOrder(indexGraph(nodes, edges, "directed").neighbors).cyclic
   }
 
-  for (const node of nodes) {
-    if (visited.has(node.id)) continue
-    if (visit(node.id, null)) return true
+  const { ids, indexOf } = indexNodes(nodes)
+  const disjointSet = new DisjointSet(ids.length)
+  for (const edge of edges) {
+    const source = indexOf.get(edge.source)
+    const target = indexOf.get(edge.target)
+    if (source === undefined || target === undefined) continue
+    if (!disjointSet.union(source, target)) return true
   }
-
   return false
 }
 
@@ -353,105 +259,54 @@ export function topoSort<TNodeData, TEdgeData>(
   edges: GraphEdge<TEdgeData>[],
   options: { method?: "kahn" | "dfs" } = {}
 ) {
+  const { ids, neighbors } = indexGraph(nodes, edges, "directed")
+
   if (options.method === "dfs") {
-    const adjacency = buildAdjacency(nodes, edges, "directed")
-    const visited = new Set<string>()
-    const recursion = new Set<string>()
-    const order: string[] = []
-
-    function visit(id: string) {
-      if (recursion.has(id)) {
-        throw new Error("Topological sort is only defined for DAGs.")
-      }
-      if (visited.has(id)) return
-      visited.add(id)
-      recursion.add(id)
-      for (const neighbor of adjacency.get(id) ?? []) {
-        visit(neighbor.id)
-      }
-      recursion.delete(id)
-      order.push(id)
+    const { order, cyclic } = depthFirstOrder(neighbors)
+    if (cyclic) {
+      throw new Error("Topological sort is only defined for DAGs.")
     }
-
-    nodes.forEach((node) => visit(node.id))
-    return order.reverse()
+    return order.reverse().map((index) => ids[index])
   }
 
-  const adjacency = buildAdjacency(nodes, edges, "directed")
-  const indegree = new Map(nodes.map((node) => [node.id, 0]))
-  for (const edge of edges) {
-    indegree.set(edge.target, (indegree.get(edge.target) ?? 0) + 1)
+  const indegree = new Int32Array(ids.length)
+  for (const targets of neighbors) {
+    for (const target of targets) indegree[target] += 1
   }
-  const queue = nodes.filter((node) => indegree.get(node.id) === 0).map((node) => node.id)
-  const order: string[] = []
+  const order: number[] = []
+  indegree.forEach((degree, index) => {
+    if (degree === 0) order.push(index)
+  })
 
-  while (queue.length > 0) {
-    const current = queue.shift()!
-    order.push(current)
-    for (const neighbor of adjacency.get(current) ?? []) {
-      const next = (indegree.get(neighbor.id) ?? 0) - 1
-      indegree.set(neighbor.id, next)
-      if (next === 0) {
-        queue.push(neighbor.id)
-      }
+  for (let head = 0; head < order.length; head += 1) {
+    for (const neighbor of neighbors[order[head]]) {
+      indegree[neighbor] -= 1
+      if (indegree[neighbor] === 0) order.push(neighbor)
     }
   }
 
-  if (order.length !== nodes.length) {
+  if (order.length !== ids.length) {
     throw new Error("Topological sort is only defined for DAGs.")
   }
 
-  return order
-}
-
-class DisjointSet {
-  private parent = new Map<string, string>()
-  private rank = new Map<string, number>()
-
-  constructor(ids: string[]) {
-    ids.forEach((id) => {
-      this.parent.set(id, id)
-      this.rank.set(id, 0)
-    })
-  }
-
-  find(id: string): string {
-    const parent = this.parent.get(id)
-    if (!parent || parent === id) return id
-    const root = this.find(parent)
-    this.parent.set(id, root)
-    return root
-  }
-
-  union(left: string, right: string) {
-    const leftRoot = this.find(left)
-    const rightRoot = this.find(right)
-    if (leftRoot === rightRoot) return false
-    const leftRank = this.rank.get(leftRoot) ?? 0
-    const rightRank = this.rank.get(rightRoot) ?? 0
-    if (leftRank < rightRank) {
-      this.parent.set(leftRoot, rightRoot)
-    } else if (leftRank > rightRank) {
-      this.parent.set(rightRoot, leftRoot)
-    } else {
-      this.parent.set(rightRoot, leftRoot)
-      this.rank.set(leftRoot, leftRank + 1)
-    }
-    return true
-  }
+  return order.map((index) => ids[index])
 }
 
 export function kruskal<TNodeData, TEdgeData>(
   nodes: GraphNode<TNodeData>[],
   edges: GraphEdge<TEdgeData>[]
 ) {
-  const disjointSet = new DisjointSet(nodes.map((node) => node.id))
+  const { ids, indexOf } = indexNodes(nodes)
+  const disjointSet = new DisjointSet(ids.length)
   const sorted = [...edges].sort((left, right) => (left.weight ?? 1) - (right.weight ?? 1))
   const tree: GraphEdge<TEdgeData>[] = []
   let totalWeight = 0
 
   for (const edge of sorted) {
-    if (!disjointSet.union(edge.source, edge.target)) continue
+    const source = indexOf.get(edge.source)
+    const target = indexOf.get(edge.target)
+    if (source === undefined || target === undefined) continue
+    if (!disjointSet.union(source, target)) continue
     tree.push(edge)
     totalWeight += edge.weight ?? 1
   }
@@ -466,32 +321,42 @@ export function prim<TNodeData, TEdgeData>(
   nodes: GraphNode<TNodeData>[],
   edges: GraphEdge<TEdgeData>[]
 ) {
-  if (nodes.length === 0) {
-    return { edges: [] as GraphEdge<TEdgeData>[], totalWeight: 0 }
-  }
-  const visited = new Set<string>([nodes[0].id])
+  const { ids, indexOf } = indexNodes(nodes)
   const tree: GraphEdge<TEdgeData>[] = []
   let totalWeight = 0
+  if (ids.length === 0) return { edges: tree, totalWeight }
 
-  while (visited.size < nodes.length) {
-    let bestEdge: GraphEdge<TEdgeData> | null = null
-    for (const edge of edges) {
-      const entersTree =
-        (visited.has(edge.source) && !visited.has(edge.target)) ||
-        (visited.has(edge.target) && !visited.has(edge.source))
-      if (!entersTree) continue
-      if (!bestEdge || (edge.weight ?? 1) < (bestEdge.weight ?? 1)) {
-        bestEdge = edge
-      }
+  const incident: number[][] = ids.map(() => [])
+  edges.forEach((edge, index) => {
+    const source = indexOf.get(edge.source)
+    const target = indexOf.get(edge.target)
+    if (source === undefined || target === undefined || source === target) return
+    incident[source].push(index)
+    incident[target].push(index)
+  })
+
+  const visited = new Uint8Array(ids.length)
+  const heap = new MinHeap()
+
+  function visit(index: number) {
+    visited[index] = 1
+    for (const edgeIndex of incident[index]) {
+      heap.push(edges[edgeIndex].weight ?? 1, edgeIndex)
     }
-    if (!bestEdge) break
-    tree.push(bestEdge)
-    totalWeight += bestEdge.weight ?? 1
-    visited.add(bestEdge.source)
-    visited.add(bestEdge.target)
   }
 
-  if (visited.size !== nodes.length) {
+  visit(0)
+  while (heap.size > 0 && tree.length < ids.length - 1) {
+    const edge = edges[heap.pop().value]
+    const source = indexOf.get(edge.source)!
+    const target = indexOf.get(edge.target)!
+    if (visited[source] === 1 && visited[target] === 1) continue
+    tree.push(edge)
+    totalWeight += edge.weight ?? 1
+    visit(visited[source] === 1 ? target : source)
+  }
+
+  if (tree.length !== ids.length - 1) {
     throw new Error("Prim requires a connected graph.")
   }
 
@@ -506,18 +371,9 @@ export function degreeCentrality<TNodeData, TEdgeData>(
   edges: GraphEdge<TEdgeData>[],
   options: { direction?: GraphDirection } = {}
 ) {
-  const direction = options.direction ?? "undirected"
-  const totals: Record<string, number> = Object.fromEntries(nodes.map((node) => [node.id, 0]))
-  for (const edge of edges) {
-    totals[edge.source] += 1
-    if (direction === "undirected") {
-      totals[edge.target] += 1
-    }
-  }
-  const normalizer = Math.max(1, nodes.length - 1)
-  return Object.fromEntries(
-    Object.entries(totals).map(([id, value]) => [id, value / normalizer])
-  )
+  const graph = indexGraph(nodes, edges, options.direction ?? "undirected")
+  const normalizer = Math.max(1, graph.ids.length - 1)
+  return toRecord(graph, (index) => graph.neighbors[index].length / normalizer)
 }
 
 export function betweennessCentrality<TNodeData, TEdgeData>(
@@ -526,64 +382,50 @@ export function betweennessCentrality<TNodeData, TEdgeData>(
   options: { direction?: GraphDirection } = {}
 ) {
   const direction = options.direction ?? "undirected"
-  const adjacency = buildAdjacency(nodes, edges, direction)
-  const centrality: Record<string, number> = Object.fromEntries(
-    nodes.map((node) => [node.id, 0])
-  )
+  const graph = indexGraph(nodes, edges, direction)
+  const count = graph.ids.length
+  const centrality = new Float64Array(count)
+  const pathCount = new Float64Array(count)
+  const dependency = new Float64Array(count)
+  const distance = new Int32Array(count)
+  const order = new Int32Array(count)
+  const predecessors: number[][] = graph.ids.map(() => [])
 
-  for (const source of nodes.map((node) => node.id)) {
-    const stack: string[] = []
-    const predecessors = new Map<string, string[]>()
-    const sigma = new Map<string, number>()
-    const distance = new Map<string, number>()
-    const queue: string[] = [source]
+  for (let source = 0; source < count; source += 1) {
+    pathCount.fill(0)
+    dependency.fill(0)
+    distance.fill(-1)
+    for (const list of predecessors) list.length = 0
+    pathCount[source] = 1
+    distance[source] = 0
+    order[0] = source
+    let reached = 1
 
-    for (const node of nodes.map((entry) => entry.id)) {
-      predecessors.set(node, [])
-      sigma.set(node, 0)
-      distance.set(node, -1)
-    }
-
-    sigma.set(source, 1)
-    distance.set(source, 0)
-
-    while (queue.length > 0) {
-      const current = queue.shift()!
-      stack.push(current)
-      for (const neighbor of adjacency.get(current) ?? []) {
-        if ((distance.get(neighbor.id) ?? -1) < 0) {
-          queue.push(neighbor.id)
-          distance.set(neighbor.id, (distance.get(current) ?? 0) + 1)
+    for (let head = 0; head < reached; head += 1) {
+      const current = order[head]
+      for (const neighbor of graph.neighbors[current]) {
+        if (distance[neighbor] === -1) {
+          distance[neighbor] = distance[current] + 1
+          order[reached] = neighbor
+          reached += 1
         }
-        if (distance.get(neighbor.id) === (distance.get(current) ?? 0) + 1) {
-          sigma.set(neighbor.id, (sigma.get(neighbor.id) ?? 0) + (sigma.get(current) ?? 0))
-          predecessors.get(neighbor.id)?.push(current)
+        if (distance[neighbor] === distance[current] + 1) {
+          pathCount[neighbor] += pathCount[current]
+          predecessors[neighbor].push(current)
         }
       }
     }
 
-    const dependency = new Map<string, number>(nodes.map((node) => [node.id, 0]))
-    while (stack.length > 0) {
-      const current = stack.pop()!
-      for (const predecessor of predecessors.get(current) ?? []) {
-        const ratio = (sigma.get(predecessor) ?? 0) / Math.max(1, sigma.get(current) ?? 1)
-        dependency.set(
-          predecessor,
-          (dependency.get(predecessor) ?? 0) +
-            ratio * (1 + (dependency.get(current) ?? 0))
-        )
+    for (let index = reached - 1; index > 0; index -= 1) {
+      const current = order[index]
+      for (const predecessor of predecessors[current]) {
+        dependency[predecessor] +=
+          (pathCount[predecessor] / pathCount[current]) * (1 + dependency[current])
       }
-      if (current !== source) {
-        centrality[current] += dependency.get(current) ?? 0
-      }
+      centrality[current] += dependency[current]
     }
   }
 
-  if (direction === "undirected") {
-    for (const key of Object.keys(centrality)) {
-      centrality[key] /= 2
-    }
-  }
-
-  return centrality
+  const scale = direction === "undirected" ? 2 : 1
+  return toRecord(graph, (index) => centrality[index] / scale)
 }

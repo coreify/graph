@@ -126,4 +126,30 @@ describe("react hooks", () => {
     })
     detach()
   })
+
+  test("supports selectors that build a new value every time", () => {
+    const store = createGraphStore()
+    const container = document.createElement("div")
+    const root = createRoot(container)
+    let renders = 0
+
+    function App() {
+      renders += 1
+      const labels = useGraphSelector(
+        store,
+        (snapshot) => snapshot.nodes.map((item) => item.label),
+        (left, right) => left.join() === right.join()
+      )
+      return React.createElement("span", null, labels.join())
+    }
+
+    React.act(() => root.render(React.createElement(App)))
+    React.act(() => store.addNode(node("a")))
+    expect(container.textContent).toBe("a")
+
+    const settled = renders
+    React.act(() => store.updateNode("a", { x: 400 }))
+    expect(renders).toBe(settled)
+    React.act(() => root.unmount())
+  })
 })

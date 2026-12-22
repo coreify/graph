@@ -9,6 +9,7 @@ screenshots/
 *.png
 *.jpg
 *.jpeg
+!assets/*.png
 
 # Temporary folders
 tmp/

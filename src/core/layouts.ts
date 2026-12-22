@@ -103,6 +103,7 @@ export function arrangeLayered<TData, EData>(
   }
 
   for (const edge of edges) {
+    if (!nodeMap.has(edge.source) || !nodeMap.has(edge.target)) continue
     adjacency.get(edge.source)?.push(edge.target)
     indegree.set(edge.target, (indegree.get(edge.target) ?? 0) + 1)
     if (direction === "undirected") {
@@ -111,36 +112,29 @@ export function arrangeLayered<TData, EData>(
     }
   }
 
-  const visited = new Set<string>()
   const levels = new Map<string, number>()
-  const queue: string[] = []
 
   const roots = nodes
     .map((node) => node.id)
     .filter((id) => (indegree.get(id) ?? 0) === 0)
 
-  for (const root of roots.length > 0 ? roots : [nodes[0].id]) {
-    if (visited.has(root)) continue
-    visited.add(root)
-    levels.set(root, 0)
-    queue.push(root)
-    while (queue.length > 0) {
-      const current = queue.shift()!
+  function assignLevels(start: string) {
+    if (levels.has(start)) return
+    const queue = [start]
+    levels.set(start, 0)
+    for (let head = 0; head < queue.length; head += 1) {
+      const current = queue[head]
       const nextLevel = (levels.get(current) ?? 0) + 1
       for (const neighbor of adjacency.get(current) ?? []) {
-        if (visited.has(neighbor)) continue
-        visited.add(neighbor)
+        if (levels.has(neighbor)) continue
         levels.set(neighbor, nextLevel)
         queue.push(neighbor)
       }
     }
   }
 
-  for (const node of nodes) {
-    if (!visited.has(node.id)) {
-      levels.set(node.id, 0)
-    }
-  }
+  roots.forEach(assignLevels)
+  for (const node of nodes) assignLevels(node.id)
 
   const buckets = new Map<number, string[]>()
   for (const [id, level] of levels.entries()) {
@@ -149,7 +143,8 @@ export function arrangeLayered<TData, EData>(
     buckets.set(level, list)
   }
 
-  const maxLevel = Math.max(...buckets.keys())
+  let maxLevel = 0
+  for (const level of buckets.keys()) maxLevel = Math.max(maxLevel, level)
   const yStep = maxLevel > 0 ? bounds.height / maxLevel : 0
   const positioned = new Map<string, GraphNode<TData>>()
 

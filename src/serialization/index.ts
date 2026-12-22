@@ -1,4 +1,7 @@
+import { DEFAULT_CANVAS_SIZE, DEFAULT_CONFIG } from "../core/constants"
 import type {
+  GraphCanvasSize,
+  GraphConfig,
   GraphDirection,
   GraphEdge,
   GraphNode,
@@ -6,42 +9,31 @@ import type {
   ShareableGraphState,
 } from "../core/types"
 
-function toBase64(value: string) {
-  if (typeof Buffer !== "undefined") {
-    return Buffer.from(value, "utf8").toString("base64")
-  }
-  if (typeof btoa !== "undefined") {
-    return btoa(value)
-  }
-  throw new Error("Base64 encoding is not available in this environment.")
-}
-
-function fromBase64(value: string) {
-  if (typeof Buffer !== "undefined") {
-    return Buffer.from(value, "base64").toString("utf8")
-  }
-  if (typeof atob !== "undefined") {
-    return atob(value)
-  }
-  throw new Error("Base64 decoding is not available in this environment.")
-}
+const INVALID_PAYLOAD = "Invalid graph state payload."
 
 function toBase64Url(value: string) {
-  return toBase64(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")
+  const binary = encodeURIComponent(value).replace(/%([\dA-F]{2})/g, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16))
+  )
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")
 }
 
 function fromBase64Url(value: string) {
-  const padded =
-    value.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((value.length + 3) % 4)
-  return fromBase64(padded)
+  const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/"))
+  try {
+    return decodeURIComponent(
+      binary.replace(
+        /[%\x80-\xff]/g,
+        (character) => `%${character.charCodeAt(0).toString(16).padStart(2, "0")}`
+      )
+    )
+  } catch {
+    return binary
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return isRecord(value)
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -96,63 +88,99 @@ export function isShareableGraphState<TNodeData = unknown, TEdgeData = unknown>(
     (candidate.indexMode === "0-index" ||
       candidate.indexMode === "1-index" ||
       candidate.indexMode === "custom") &&
-    isPlainObject(candidate.config) &&
-    isPlainObject(candidate.customLabels) &&
+    isRecord(candidate.config) &&
+    isRecord(candidate.customLabels) &&
     canvasSizeValid
   )
+}
+
+function restoreConfig(config: Record<string, unknown>): GraphConfig {
+  const restored: Record<string, unknown> = { ...config }
+  for (const [key, fallback] of Object.entries(DEFAULT_CONFIG)) {
+    const value = restored[key]
+    const isValid =
+      typeof fallback === "number"
+        ? isFiniteNumber(value) && value >= 0
+        : typeof value === "string"
+    if (!isValid) restored[key] = fallback
+  }
+  return restored as unknown as GraphConfig
+}
+
+function restoreCanvasSize(canvasSize: unknown): GraphCanvasSize {
+  const candidate = isRecord(canvasSize) ? canvasSize : {}
+  const { width, height } = candidate
+  return {
+    width: isFiniteNumber(width) && width >= 0 ? width : DEFAULT_CANVAS_SIZE.width,
+    height: isFiniteNumber(height) && height >= 0 ? height : DEFAULT_CANVAS_SIZE.height,
+  }
+}
+
+function withoutData<TItem extends { data?: unknown }>(item: TItem) {
+  const { data, ...rest } = item
+  return rest
 }
 
 export function serialize<TNodeData = unknown, TEdgeData = unknown>(
   state: ShareableGraphState<TNodeData, TEdgeData>
 ) {
+  if (!isShareableGraphState(state)) {
+    throw new Error(INVALID_PAYLOAD)
+  }
   return JSON.stringify(state)
 }
 
-export function deserialize<TNodeData = unknown, TEdgeData = unknown>(value: string) {
-  const parsed = JSON.parse(value) as unknown
-  if (!isShareableGraphState<TNodeData, TEdgeData>(parsed)) {
-    throw new Error("Invalid graph state payload.")
+export function deserialize<TNodeData = unknown, TEdgeData = unknown>(
+  value: string
+): GraphState<TNodeData, TEdgeData> {
+  const candidate = JSON.parse(value) as unknown
+  if (!isShareableGraphState<TNodeData, TEdgeData>(candidate)) {
+    throw new Error(INVALID_PAYLOAD)
   }
-  const candidate = parsed as ShareableGraphState<TNodeData, TEdgeData>
-  const canvasSize =
-    candidate.canvasSize && isRecord(candidate.canvasSize)
-      ? {
-          width:
-            typeof candidate.canvasSize.width === "number" &&
-            Number.isFinite(candidate.canvasSize.width) &&
-            candidate.canvasSize.width >= 0
-              ? candidate.canvasSize.width
-              : 800,
-          height:
-            typeof candidate.canvasSize.height === "number" &&
-            Number.isFinite(candidate.canvasSize.height) &&
-            candidate.canvasSize.height >= 0
-              ? candidate.canvasSize.height
-              : 600,
-        }
-      : { width: 800, height: 600 }
-  const state: GraphState<TNodeData, TEdgeData> = {
-    nodes: candidate.nodes.map((node) => ({ ...node })),
-    edges: candidate.edges.map((edge) => ({ ...edge })),
+  const nodes = new Map<string, GraphNode<TNodeData>>()
+  for (const node of candidate.nodes) {
+    if (!nodes.has(node.id)) nodes.set(node.id, { ...node })
+  }
+  return {
+    nodes: Array.from(nodes.values()),
+    edges: candidate.edges
+      .filter((edge) => nodes.has(edge.source) && nodes.has(edge.target))
+      .map((edge) => ({ ...edge })),
     direction: candidate.direction,
     indexMode: candidate.indexMode,
-    config: { ...candidate.config },
-    customLabels: { ...candidate.customLabels },
-    canvasSize,
+    config: restoreConfig(candidate.config as unknown as Record<string, unknown>),
+    customLabels: Object.fromEntries(
+      Object.entries(candidate.customLabels).filter(([, label]) => typeof label === "string")
+    ),
+    canvasSize: restoreCanvasSize(candidate.canvasSize),
   }
-  return state
 }
 
 export function encodeGraphStateForShare<TNodeData = unknown, TEdgeData = unknown>(
-  state: ShareableGraphState<TNodeData, TEdgeData>
+  state: ShareableGraphState<TNodeData, TEdgeData>,
+  options: { includeData?: boolean } = {}
 ) {
-  return toBase64Url(serialize(state))
+  if (options.includeData ?? true) return toBase64Url(serialize(state))
+  return toBase64Url(
+    serialize({
+      ...state,
+      nodes: state.nodes.map(withoutData),
+      edges: state.edges.map(withoutData),
+    })
+  )
 }
 
 export function decodeGraphStateFromShare<TNodeData = unknown, TEdgeData = unknown>(
   value: string
 ) {
-  return deserialize<TNodeData, TEdgeData>(fromBase64Url(value))
+  let json: string
+  try {
+    json = fromBase64Url(value)
+    JSON.parse(json)
+  } catch {
+    throw new Error(INVALID_PAYLOAD)
+  }
+  return deserialize<TNodeData, TEdgeData>(json)
 }
 
 export function toAdjacencyList<TNodeData, TEdgeData>(
@@ -177,6 +205,7 @@ export function toAdjacencyList<TNodeData, TEdgeData>(
     adjacency.set(node.id, [])
   }
   for (const edge of edges) {
+    if (!adjacency.has(edge.source) || !adjacency.has(edge.target)) continue
     const value = options.weighted
       ? { id: edge.target, weight: edge.weight ?? 1 }
       : edge.target
@@ -235,7 +264,7 @@ export function toDOT<TNodeData, TEdgeData>(
 
   for (const edge of edges) {
     const attributes: string[] = []
-    if (typeof edge.weight === "number") {
+    if (isFiniteNumber(edge.weight)) {
       attributes.push(`weight=${edge.weight}`)
     }
     if (edge.label) {

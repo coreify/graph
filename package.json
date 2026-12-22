@@ -6,54 +6,101 @@
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/worker/thread.js",
+    "./dist/worker/thread.cjs"
+  ],
   "files": [
     "dist",
     "README.md",
     "LICENSE"
   ],
+  "engines": {
+    "node": ">=18"
+  },
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./core": {
-      "types": "./dist/core/index.d.ts",
-      "import": "./dist/core/index.js",
-      "require": "./dist/core/index.cjs"
+      "import": {
+        "types": "./dist/core/index.d.ts",
+        "default": "./dist/core/index.js"
+      },
+      "require": {
+        "types": "./dist/core/index.d.cts",
+        "default": "./dist/core/index.cjs"
+      }
     },
     "./react": {
-      "types": "./dist/react/index.d.ts",
-      "import": "./dist/react/index.js",
-      "require": "./dist/react/index.cjs"
+      "import": {
+        "types": "./dist/react/index.d.ts",
+        "default": "./dist/react/index.js"
+      },
+      "require": {
+        "types": "./dist/react/index.d.cts",
+        "default": "./dist/react/index.cjs"
+      }
     },
     "./algorithms": {
-      "types": "./dist/algorithms/index.d.ts",
-      "import": "./dist/algorithms/index.js",
-      "require": "./dist/algorithms/index.cjs"
+      "import": {
+        "types": "./dist/algorithms/index.d.ts",
+        "default": "./dist/algorithms/index.js"
+      },
+      "require": {
+        "types": "./dist/algorithms/index.d.cts",
+        "default": "./dist/algorithms/index.cjs"
+      }
     },
     "./serialization": {
-      "types": "./dist/serialization/index.d.ts",
-      "import": "./dist/serialization/index.js",
-      "require": "./dist/serialization/index.cjs"
+      "import": {
+        "types": "./dist/serialization/index.d.ts",
+        "default": "./dist/serialization/index.js"
+      },
+      "require": {
+        "types": "./dist/serialization/index.d.cts",
+        "default": "./dist/serialization/index.cjs"
+      }
     },
     "./persist": {
-      "types": "./dist/persist/index.d.ts",
-      "import": "./dist/persist/index.js",
-      "require": "./dist/persist/index.cjs"
+      "import": {
+        "types": "./dist/persist/index.d.ts",
+        "default": "./dist/persist/index.js"
+      },
+      "require": {
+        "types": "./dist/persist/index.d.cts",
+        "default": "./dist/persist/index.cjs"
+      }
     },
     "./worker": {
-      "types": "./dist/worker/index.d.ts",
-      "import": "./dist/worker/index.js",
-      "require": "./dist/worker/index.cjs"
-    }
+      "import": {
+        "types": "./dist/worker/index.d.ts",
+        "default": "./dist/worker/index.js"
+      },
+      "require": {
+        "types": "./dist/worker/index.d.cts",
+        "default": "./dist/worker/index.cjs"
+      }
+    },
+    "./worker/thread": {
+      "types": "./dist/worker/thread.d.ts",
+      "default": "./dist/worker/thread.js"
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "format": "prettier --write \"**/*.{ts,tsx,js,json,md}\""
+    "format": "prettier --write \"**/*.{ts,tsx,js,json,md}\"",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "keywords": [
     "graph",
@@ -83,6 +130,7 @@
   "devDependencies": {
     "@types/node": "^25.5.0",
     "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.3.0",
     "jsdom": "^29.0.1",
     "prettier": "^3.8.1",
     "react-dom": "^19.2.4",

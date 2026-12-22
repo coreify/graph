@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="Coreify Graph">
+  <rect width="96" height="96" rx="24" fill="#1F7A3D"/>
+  <path d="M68 34.5 48 23 26.5 35.5v25L48 73l21.5-12.5V49H50" fill="none" stroke="#fff" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="68" cy="34.5" r="8" fill="#fff"/>
+  <circle cx="50" cy="49" r="8" fill="#fff"/>
+</svg>
