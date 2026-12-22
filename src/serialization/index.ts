@@ -195,13 +195,8 @@ export function toAdjacencyList<TNodeData, TEdgeData>(
 export function toAdjacencyMatrix<TNodeData, TEdgeData>(
   nodes: GraphNode<TNodeData>[],
   edges: GraphEdge<TEdgeData>[],
-  options?: { direction?: GraphDirection; weighted?: false }
-): number[][]
-export function toAdjacencyMatrix<TNodeData, TEdgeData>(
-  nodes: GraphNode<TNodeData>[],
-  edges: GraphEdge<TEdgeData>[],
   options: { direction?: GraphDirection; weighted?: boolean } = {}
-) {
+): number[][] {
   const direction = options.direction ?? "undirected"
   const indexById = new Map(nodes.map((node, index) => [node.id, index]))
   const matrix = Array.from({ length: nodes.length }, () =>
